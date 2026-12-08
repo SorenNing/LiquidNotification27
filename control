@@ -1,0 +1,11 @@
+Package: com.ning.liquidnotification
+Name: Notification 27
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Notification, banner, Live Activity, Focus summary, and lock-screen action glass backed by the Folder 27 0.1.14 Theseus Clear Metal pipeline.
+Depends: mobilesubstrate, firmware (>= 17.0)
+Conflicts: com.ning.notificationplatterglass
+Section: Tweaks
+Maintainer: Ning
+Author: Ning
+Tag: purpose::extension

@@ -1,0 +1,25 @@
+{
+  "name": "LiquidNotification",
+  "displayName": "Notification 27",
+  "repository": "SorenNing/LiquidNotification27",
+  "package": "com.ning.liquidnotification",
+  "version": "0.1.0",
+  "deployment": "17.0",
+  "glassBaseline": "LiquidFolder 0.1.14 d8eb40b",
+  "notificationBaseline": "NotificationPlatterGlass 0.2.5 015f22d",
+  "author": "Ning",
+  "maintainer": "Ning",
+  "buildPolicy": "workflow_dispatch only; source sync plus per-blob verification first; one authorized dual run; no automatic retries",
+  "variants": {
+    "rootless": {
+      "arch": "arm64",
+      "architecture": "iphoneos-arm64",
+      "prefix": "var/jb"
+    },
+    "roothide": {
+      "arch": "arm64e",
+      "architecture": "iphoneos-arm64e",
+      "prefix": ""
+    }
+  }
+}

@@ -1,0 +1,727 @@
+#import "LNGlassPlatterView.h"
+#import "LNNotificationIPC.h"
+#include "LNNotificationSlots.h"
+#import <QuartzCore/QuartzCore.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <notify.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+@class LNGlassBinding;
+@class LNBackdropView;
+
+static bool LNUsedSlots[LN_NOTIF_MAX_SLOTS] = {};
+static char LNLayerBindingKey;
+
+static IMP LNOriginalFilters = NULL;
+static IMP LNOriginalEnabled = NULL;
+static IMP LNOriginalScale = NULL;
+static IMP LNOriginalIgnoresScreenClip = NULL;
+static IMP LNOriginalMarginWidth = NULL;
+static IMP LNOriginalZoom = NULL;
+static IMP LNOriginalAllowsInPlace = NULL;
+static IMP LNOriginalGroupName = NULL;
+static IMP LNOriginalGroupNamespace = NULL;
+static IMP LNOriginalUsesGlobalGroupNamespace = NULL;
+
+static int LNReadyToken = -1;
+static BOOL LNReadyChecked = NO;
+static uint64_t LNReadyCachedValue = LN_NOTIF_READY_OFF;
+static NSMutableArray<dispatch_block_t> *LNStateCallbacks = nil;
+static NSHashTable<LNGlassPlatterView *> *LNLiveViews = nil;
+
+// Forward declarations for all static helpers
+static Class LNBackdropLayerClass(void);
+static Class LNFilterClass(void);
+static SEL LNTypeSelector(void);
+static SEL LNFilterWithTypeSelector(void);
+static SEL LNGroupNameSelector(void);
+static BOOL LNCheckMethodSignature(Method method, unsigned argCount);
+static LNGlassBinding *LNAssociatedBinding(id object);
+static void LNSetWeakBinding(id object, LNGlassBinding *binding);
+static void LNSetIfChanged(CALayer *layer, NSString *key, id value);
+static BOOL LNHasOwnFilters(NSArray *filters);
+static BOOL LNApplyBackdropFilter(LNGlassBinding *binding, NSString *name, BOOL probe);
+static void LNReleaseSlotDeferred(uint32_t slot, int token);
+static void LNSetFiltersHook(CALayer *layer, SEL cmd, NSArray *filters);
+static void LNSetEnabledHook(CALayer *layer, SEL cmd, BOOL enabled);
+static void LNSetScaleHook(CALayer *layer, SEL cmd, double scale);
+static void LNSetIgnoresScreenClipHook(CALayer *layer, SEL cmd, BOOL ignores);
+static void LNSetMarginWidthHook(CALayer *layer, SEL cmd, double width);
+static void LNSetZoomHook(CALayer *layer, SEL cmd, double zoom);
+static void LNSetAllowsInPlaceHook(CALayer *layer, SEL cmd, BOOL allows);
+static void LNSetGroupNameHook(CALayer *layer, SEL cmd, NSString *name);
+static void LNSetGroupNamespaceHook(CALayer *layer, SEL cmd, NSString *ns);
+static void LNSetUsesGlobalGroupNamespaceHook(CALayer *layer, SEL cmd, BOOL usesGlobal);
+static void LNInstallBackdropLayerHooks(void);
+static void LNRefreshReadyStateFromNotify(void);
+static void LNBackboardStateDarwinCallback(CFNotificationCenterRef center, void *observer,
+                                           CFStringRef name, const void *object,
+                                           CFDictionaryRef userInfo);
+static void LNEnsureBackboardObserver(void);
+
+static Class LNBackdropLayerClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"CABackdropLayer"); });
+    return cls;
+}
+
+static Class LNFilterClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cls = NSClassFromString(@"CAFilter"); });
+    return cls;
+}
+
+static SEL LNTypeSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"type"); });
+    return sel;
+}
+
+static SEL LNFilterWithTypeSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"filterWithType:"); });
+    return sel;
+}
+
+static SEL LNGroupNameSelector(void) {
+    static SEL sel;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sel = NSSelectorFromString(@"groupName"); });
+    return sel;
+}
+
+static BOOL LNCheckMethodSignature(Method method, unsigned argCount) {
+    if (!method || method_getNumberOfArguments(method) != argCount) return NO;
+    char ret[8] = {0};
+    method_getReturnType(method, ret, sizeof(ret));
+    return strcmp(ret, "v") == 0;
+}
+
+@interface LNBackdropView : UIView
+@end
+
+@implementation LNBackdropView
++ (Class)layerClass {
+    return LNBackdropLayerClass() ?: CALayer.class;
+}
+@end
+
+@interface LNGlassBinding : NSObject
+@property(nonatomic) uint32_t slot;
+@property(nonatomic) BOOL hasSlot;
+@property(nonatomic) int token;
+@property(nonatomic) uint64_t packed;
+@property(nonatomic) uint8_t variant;
+@property(nonatomic) BOOL active;
+@property(nonatomic) BOOL needsConfigSync;
+@property(nonatomic) BOOL probe;
+@property(nonatomic) BOOL applying;
+@property(nonatomic, weak) CALayer *backdrop;
+@property(nonatomic, copy) NSString *filterName;
+@property(nonatomic, copy) NSString *groupName;
+@property(nonatomic, strong) id cachedFilter;
+@end
+
+@implementation LNGlassBinding
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _token = -1;
+        _needsConfigSync = YES;
+    }
+    return self;
+}
+@end
+
+@interface LNWeakBindingBox : NSObject
+@property(nonatomic, weak) LNGlassBinding *binding;
+@end
+
+@implementation LNWeakBindingBox
+@end
+
+static LNGlassBinding *LNAssociatedBinding(id object) {
+    if (!object) return nil;
+    return ((LNWeakBindingBox *)objc_getAssociatedObject(object, &LNLayerBindingKey)).binding;
+}
+
+static void LNSetWeakBinding(id object, LNGlassBinding *binding) {
+    if (!object) return;
+    LNWeakBindingBox *box = nil;
+    if (binding) {
+        box = [LNWeakBindingBox new];
+        box.binding = binding;
+    }
+    objc_setAssociatedObject(object, &LNLayerBindingKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void LNSetIfChanged(CALayer *layer, NSString *key, id value) {
+    @try {
+        id current = [layer valueForKey:key];
+        if (current == value) return;
+        if (current && value && [current isEqual:value]) return;
+        [layer setValue:value forKey:key];
+    } @catch (__unused NSException *exception) {}
+}
+
+static BOOL LNHasOwnFilters(NSArray *filters) {
+    if (filters.count != 1) return NO;
+    @try {
+        id type = [filters.firstObject valueForKey:@"type"];
+        return [type isKindOfClass:NSString.class] && [type hasPrefix:@LN_NOTIF_FILTER_PREFIX];
+    } @catch (__unused NSException *exception) {
+        return NO;
+    }
+}
+
+static BOOL LNApplyBackdropFilter(LNGlassBinding *binding, NSString *name, BOOL probe) {
+    CALayer *layer = binding.backdrop;
+    if (!layer || binding.applying || !name) return NO;
+
+    // Steady-state fast path: skip CATransaction and KVC queries when active
+    // filter identity and isolated groupName remain intact.
+    if (binding.active && !binding.needsConfigSync && binding.probe == probe &&
+        binding.cachedFilter && [binding.filterName isEqualToString:name]) {
+        NSArray *existingFilters = layer.filters;
+        BOOL filterIntact = existingFilters.count == 1 && existingFilters.firstObject == binding.cachedFilter;
+        BOOL groupIntact = YES;
+        SEL groupSel = LNGroupNameSelector();
+        if ([layer respondsToSelector:groupSel]) {
+            id currentGroup = ((id (*)(id, SEL))objc_msgSend)(layer, groupSel);
+            groupIntact = [currentGroup isKindOfClass:NSString.class] &&
+                [currentGroup isEqualToString:binding.groupName];
+        } else {
+            @try {
+                id currentGroup = [layer valueForKey:@"groupName"];
+                groupIntact = [currentGroup isKindOfClass:NSString.class] &&
+                    [currentGroup isEqualToString:binding.groupName];
+            } @catch (__unused NSException *exception) {}
+        }
+        if (filterIntact && groupIntact) return YES;
+        if (!groupIntact) binding.needsConfigSync = YES;
+    }
+
+    binding.applying = YES;
+    BOOL success = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        if (binding.needsConfigSync) {
+            LNSetIfChanged(layer, @"enabled", @YES);
+            LNSetIfChanged(layer, @"scale", @1);
+            // Match Folder 27 0.1.14 CABackdropLayer isolation properties:
+            // keep ignoresScreenClip = NO so QuartzCore hardware-clips offscreen
+            // screen edges instead of feeding (0,0,0) black pixels into inward refraction.
+            LNSetIfChanged(layer, @"ignoresScreenClip", @NO);
+            LNSetIfChanged(layer, @"marginWidth", @0);
+            LNSetIfChanged(layer, @"zoom", @0);
+            LNSetIfChanged(layer, @"allowsInPlaceFiltering", @NO);
+            LNSetIfChanged(layer, @"reducesCaptureBitDepth", @NO);
+            LNSetIfChanged(layer, @"zoomEnabled", @NO);
+            LNSetIfChanged(layer, @"usesGlobalGroupNamespace", @NO);
+            LNSetIfChanged(layer, @"layerUsesCoreImageFilters", @NO);
+            LNSetIfChanged(layer, @"windowServerAware", @NO);
+            LNSetIfChanged(layer, @"groupName", binding.groupName);
+            LNSetIfChanged(layer, @"groupNamespace", @"com.ning.liquidnotification.glass");
+        }
+        NSArray *filters = layer.filters;
+        id current = filters.count == 1 ? filters.firstObject : nil;
+        SEL typeSel = LNTypeSelector();
+        BOOL matches = binding.probe == probe &&
+            ((binding.cachedFilter && current == binding.cachedFilter) ||
+             ([current respondsToSelector:typeSel] &&
+              [((id (*)(id, SEL))objc_msgSend)(current, typeSel) isEqualToString:name]));
+        if (!matches) {
+            Class cls = LNFilterClass();
+            SEL filterSel = LNFilterWithTypeSelector();
+            id filter = [cls respondsToSelector:filterSel]
+                ? ((id (*)(id, SEL, id))objc_msgSend)(cls, filterSel, name)
+                : nil;
+            if (filter) {
+                if (probe) [filter setValue:@0.01 forKey:@"inputRadius"];
+                layer.filters = @[filter];
+                binding.cachedFilter = filter;
+                matches = YES;
+            }
+        } else if (!binding.cachedFilter && current) {
+            binding.cachedFilter = current;
+        }
+        if (matches) {
+            binding.filterName = name;
+            binding.probe = probe;
+            binding.active = YES;
+            binding.needsConfigSync = NO;
+            success = YES;
+        }
+    } @catch (__unused NSException *exception) {
+    } @finally {
+        [CATransaction commit];
+        binding.applying = NO;
+    }
+    return success;
+}
+
+static void LNReleaseSlotDeferred(uint32_t slot, int token) {
+    // Wait until the layer-removal CA transaction commits before recycling the slot.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (token >= 0) {
+            notify_set_state(token, 0ULL);
+            notify_cancel(token);
+        }
+        LNNotificationReleaseSlot(LNUsedSlots, LN_NOTIF_MAX_SLOTS, slot);
+    });
+}
+
+static void LNSetFiltersHook(CALayer *layer, SEL cmd, NSArray *filters) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (NSThread.isMainThread && binding.active && !binding.applying &&
+        binding.backdrop == layer && !LNHasOwnFilters(filters)) {
+        return;
+    }
+    if (LNOriginalFilters) ((void (*)(id, SEL, id))LNOriginalFilters)(layer, cmd, filters);
+}
+
+static void LNSetEnabledHook(CALayer *layer, SEL cmd, BOOL enabled) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalEnabled) ((void (*)(id, SEL, BOOL))LNOriginalEnabled)(layer, cmd, YES);
+        return;
+    }
+    if (LNOriginalEnabled) ((void (*)(id, SEL, BOOL))LNOriginalEnabled)(layer, cmd, enabled);
+}
+
+static void LNSetScaleHook(CALayer *layer, SEL cmd, double scale) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalScale) ((void (*)(id, SEL, double))LNOriginalScale)(layer, cmd, 1.0);
+        return;
+    }
+    if (LNOriginalScale) ((void (*)(id, SEL, double))LNOriginalScale)(layer, cmd, scale);
+}
+
+static void LNSetIgnoresScreenClipHook(CALayer *layer, SEL cmd, BOOL ignores) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalIgnoresScreenClip)
+            ((void (*)(id, SEL, BOOL))LNOriginalIgnoresScreenClip)(layer, cmd, NO);
+        return;
+    }
+    if (LNOriginalIgnoresScreenClip)
+        ((void (*)(id, SEL, BOOL))LNOriginalIgnoresScreenClip)(layer, cmd, ignores);
+}
+
+static void LNSetMarginWidthHook(CALayer *layer, SEL cmd, double width) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalMarginWidth) ((void (*)(id, SEL, double))LNOriginalMarginWidth)(layer, cmd, 0.0);
+        return;
+    }
+    if (LNOriginalMarginWidth) ((void (*)(id, SEL, double))LNOriginalMarginWidth)(layer, cmd, width);
+}
+
+static void LNSetZoomHook(CALayer *layer, SEL cmd, double zoom) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalZoom) ((void (*)(id, SEL, double))LNOriginalZoom)(layer, cmd, 0.0);
+        return;
+    }
+    if (LNOriginalZoom) ((void (*)(id, SEL, double))LNOriginalZoom)(layer, cmd, zoom);
+}
+
+static void LNSetAllowsInPlaceHook(CALayer *layer, SEL cmd, BOOL allows) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalAllowsInPlace) ((void (*)(id, SEL, BOOL))LNOriginalAllowsInPlace)(layer, cmd, NO);
+        return;
+    }
+    if (LNOriginalAllowsInPlace) ((void (*)(id, SEL, BOOL))LNOriginalAllowsInPlace)(layer, cmd, allows);
+}
+
+static void LNSetGroupNameHook(CALayer *layer, SEL cmd, NSString *name) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer && binding.groupName) {
+        if (LNOriginalGroupName)
+            ((void (*)(id, SEL, id))LNOriginalGroupName)(layer, cmd, binding.groupName);
+        return;
+    }
+    if (LNOriginalGroupName) ((void (*)(id, SEL, id))LNOriginalGroupName)(layer, cmd, name);
+}
+
+static void LNSetGroupNamespaceHook(CALayer *layer, SEL cmd, NSString *ns) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalGroupNamespace)
+            ((void (*)(id, SEL, id))LNOriginalGroupNamespace)(layer, cmd, @"com.ning.liquidnotification.glass");
+        return;
+    }
+    if (LNOriginalGroupNamespace) ((void (*)(id, SEL, id))LNOriginalGroupNamespace)(layer, cmd, ns);
+}
+
+static void LNSetUsesGlobalGroupNamespaceHook(CALayer *layer, SEL cmd, BOOL usesGlobal) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalUsesGlobalGroupNamespace)
+            ((void (*)(id, SEL, BOOL))LNOriginalUsesGlobalGroupNamespace)(layer, cmd, NO);
+        return;
+    }
+    if (LNOriginalUsesGlobalGroupNamespace)
+        ((void (*)(id, SEL, BOOL))LNOriginalUsesGlobalGroupNamespace)(layer, cmd, usesGlobal);
+}
+
+static void LNInstallBackdropLayerHooks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = LNBackdropLayerClass();
+        if (!cls) return;
+        struct {
+            const char *selName;
+            IMP replacement;
+            IMP *original;
+        } hooks[] = {
+            {"setFilters:", (IMP)LNSetFiltersHook, &LNOriginalFilters},
+            {"setEnabled:", (IMP)LNSetEnabledHook, &LNOriginalEnabled},
+            {"setScale:", (IMP)LNSetScaleHook, &LNOriginalScale},
+            {"setIgnoresScreenClip:", (IMP)LNSetIgnoresScreenClipHook, &LNOriginalIgnoresScreenClip},
+            {"setMarginWidth:", (IMP)LNSetMarginWidthHook, &LNOriginalMarginWidth},
+            {"setZoom:", (IMP)LNSetZoomHook, &LNOriginalZoom},
+            {"setAllowsInPlaceFiltering:", (IMP)LNSetAllowsInPlaceHook, &LNOriginalAllowsInPlace},
+            {"setGroupName:", (IMP)LNSetGroupNameHook, &LNOriginalGroupName},
+            {"setGroupNamespace:", (IMP)LNSetGroupNamespaceHook, &LNOriginalGroupNamespace},
+            {"setUsesGlobalGroupNamespace:", (IMP)LNSetUsesGlobalGroupNamespaceHook, &LNOriginalUsesGlobalGroupNamespace},
+        };
+        for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
+            if (*(hooks[i].original) != NULL) continue;
+            SEL sel = sel_registerName(hooks[i].selName);
+            Method method = class_getInstanceMethod(cls, sel);
+            if (!LNCheckMethodSignature(method, 3)) continue;
+            const char *types = method_getTypeEncoding(method);
+            IMP prior = method_getImplementation(method);
+            if (!types || !prior || prior == hooks[i].replacement) continue;
+            *(hooks[i].original) = prior;
+            if (!class_addMethod(cls, sel, hooks[i].replacement, types)) {
+                *(hooks[i].original) = method_setImplementation(class_getInstanceMethod(cls, sel), hooks[i].replacement);
+            }
+        }
+    });
+}
+
+static void LNRefreshReadyStateFromNotify(void) {
+    if (LNReadyToken < 0) {
+        int token = -1;
+        if (notify_register_check(LN_NOTIF_BACKBOARD_READY_STATE, &token) == NOTIFY_STATUS_OK) {
+            LNReadyToken = token;
+        }
+    }
+    if (LNReadyToken >= 0) {
+        uint64_t val = LN_NOTIF_READY_OFF;
+        if (notify_get_state(LNReadyToken, &val) == NOTIFY_STATUS_OK) {
+            LNReadyCachedValue = val;
+            LNReadyChecked = YES;
+        }
+    }
+}
+
+static void LNBackboardStateDarwinCallback(__unused CFNotificationCenterRef center,
+                                           __unused void *observer,
+                                           __unused CFStringRef name,
+                                           __unused const void *object,
+                                           __unused CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LNRefreshReadyStateFromNotify();
+        NSArray<dispatch_block_t> *callbacks = [LNStateCallbacks copy];
+        for (dispatch_block_t cb in callbacks) cb();
+        for (LNGlassPlatterView *view in LNLiveViews.allObjects) {
+            if (LNBackboardIsReady()) [view ln_refreshGeometry];
+            else [view ln_deactivate];
+        }
+    });
+}
+
+static void LNEnsureBackboardObserver(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        LNLiveViews = [NSHashTable weakObjectsHashTable];
+        LNStateCallbacks = [NSMutableArray array];
+        LNRefreshReadyStateFromNotify();
+        CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+        CFNotificationCenterAddObserver(darwin, &LNReadyToken, LNBackboardStateDarwinCallback,
+                                        CFSTR(LN_NOTIF_BACKBOARD_READY_NOTIFY), NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(darwin, &LNReadyToken, LNBackboardStateDarwinCallback,
+                                        CFSTR(LN_NOTIF_BACKBOARD_SAFEMODE_NOTIFY), NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    });
+}
+
+uint64_t LNBackboardReadyState(void) {
+    LNEnsureBackboardObserver();
+    if (LNReadyToken >= 0) {
+        int changed = 0;
+        if (!LNReadyChecked || (notify_check(LNReadyToken, &changed) == NOTIFY_STATUS_OK && changed)) {
+            LNRefreshReadyStateFromNotify();
+        }
+    }
+    return LNReadyCachedValue;
+}
+
+BOOL LNBackboardIsReady(void) {
+    uint64_t state = LNBackboardReadyState();
+    return state == LN_NOTIF_READY_IDENTITY_HOOKED || state == LN_NOTIF_READY_PROBE_FALLBACK;
+}
+
+void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
+    if (!callback) return;
+    LNEnsureBackboardObserver();
+    if (NSThread.isMainThread) {
+        [LNStateCallbacks addObject:[callback copy]];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [LNStateCallbacks addObject:[callback copy]];
+        });
+    }
+}
+
+@interface LNGlassPlatterView ()
+@property(nonatomic, strong) LNBackdropView *backdropView;
+@property(nonatomic, strong) LNGlassBinding *binding;
+@property(nonatomic) CGRect lastShadowBounds;
+@property(nonatomic) CGFloat lastShadowRadius;
+@end
+
+@implementation LNGlassPlatterView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        LNInstallBackdropLayerHooks();
+        LNEnsureBackboardObserver();
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        self.clipsToBounds = NO;
+        self.userInteractionEnabled = NO;
+        self.accessibilityElementsHidden = YES;
+
+        // Match Folder 27 0.1.14 native external shadow on unclipped host layer.
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.0156f;
+        self.layer.shadowRadius = 2.8;
+        self.layer.shadowOffset = CGSizeMake(0.0, 8.03);
+
+        _backdropView = [[LNBackdropView alloc] initWithFrame:self.bounds];
+        _backdropView.backgroundColor = UIColor.clearColor;
+        _backdropView.opaque = NO;
+        _backdropView.userInteractionEnabled = NO;
+        _backdropView.layer.masksToBounds = YES;
+        _backdropView.layer.cornerCurve = kCACornerCurveContinuous;
+        [self addSubview:_backdropView];
+
+        _binding = [LNGlassBinding new];
+        _binding.backdrop = _backdropView.layer;
+        LNSetWeakBinding(_backdropView.layer, _binding);
+
+        _lastShadowBounds = CGRectNull;
+        _lastShadowRadius = -1.0;
+
+        [LNLiveViews addObject:self];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    LNGlassBinding *binding = _binding;
+    if (binding) {
+        binding.active = NO;
+        LNSetWeakBinding(binding.backdrop, nil);
+        if (binding.hasSlot) {
+            uint32_t slot = binding.slot;
+            int token = binding.token;
+            binding.hasSlot = NO;
+            binding.token = -1;
+            LNReleaseSlotDeferred(slot, token);
+        }
+    }
+}
+
+- (void)setGlassCornerRadius:(CGFloat)glassCornerRadius {
+    if (!isfinite(glassCornerRadius) || glassCornerRadius < 0.0) glassCornerRadius = 0.0;
+    if (fabs(_glassCornerRadius - glassCornerRadius) <= 0.001) return;
+    _glassCornerRadius = glassCornerRadius;
+    [self ln_refreshGeometry];
+}
+
+- (void)setContinuousCapsule:(BOOL)continuousCapsule {
+    if (_continuousCapsule == continuousCapsule) return;
+    _continuousCapsule = continuousCapsule;
+    [self ln_refreshGeometry];
+}
+
+- (void)setHidden:(BOOL)hidden {
+    BOOL wasHidden = self.hidden;
+    [super setHidden:hidden];
+    if (hidden) {
+        [self ln_deactivate];
+    } else if (wasHidden) {
+        [self ln_refreshGeometry];
+    }
+}
+
+- (void)setAlpha:(CGFloat)alpha {
+    CGFloat prev = self.alpha;
+    [super setAlpha:alpha];
+    if (alpha <= 0.01) {
+        [self ln_deactivate];
+    } else if (prev <= 0.01) {
+        [self ln_refreshGeometry];
+    }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) {
+        [self ln_refreshGeometry];
+    } else {
+        [self ln_deactivate];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self ln_refreshGeometry];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection.userInterfaceStyle != self.traitCollection.userInterfaceStyle ||
+        fabs(previousTraitCollection.displayScale - self.traitCollection.displayScale) > 0.01) {
+        [self ln_refreshGeometry];
+    }
+}
+
+- (void)ln_deactivate {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ln_deactivate]; });
+        return;
+    }
+    LNGlassBinding *binding = self.binding;
+    if (!binding) return;
+    if (!binding.active && !binding.hasSlot) return;
+
+    binding.active = NO;
+    binding.applying = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        CALayer *layer = binding.backdrop;
+        if (layer) {
+            layer.filters = nil;
+            LNSetIfChanged(layer, @"enabled", @NO);
+        }
+    } @catch (__unused NSException *exception) {
+    } @finally {
+        [CATransaction commit];
+        binding.applying = NO;
+    }
+
+    binding.cachedFilter = nil;
+    binding.filterName = nil;
+    binding.packed = 0ULL;
+    binding.needsConfigSync = YES;
+
+    if (binding.hasSlot) {
+        uint32_t slot = binding.slot;
+        int token = binding.token;
+        binding.hasSlot = NO;
+        binding.token = -1;
+        binding.groupName = nil;
+        LNReleaseSlotDeferred(slot, token);
+    }
+}
+
+- (void)ln_refreshGeometry {
+    if (!NSThread.isMainThread) return;
+    uint64_t readyState = LNBackboardReadyState();
+    BOOL ready = (readyState == LN_NOTIF_READY_IDENTITY_HOOKED ||
+                  readyState == LN_NOTIF_READY_PROBE_FALLBACK);
+    CGRect bounds = self.bounds;
+    CGFloat w = CGRectGetWidth(bounds);
+    CGFloat h = CGRectGetHeight(bounds);
+    if (!ready || !self.window || self.hidden || self.alpha <= 0.01 ||
+        !isfinite(w) || !isfinite(h) || w <= 2.0 || h <= 2.0) {
+        [self ln_deactivate];
+        return;
+    }
+
+    CGFloat halfShort = MIN(w, h) * 0.5;
+    CGFloat radius = self.glassCornerRadius;
+    if (!(radius > 0.0 && isfinite(radius))) radius = MIN(w, h) * 0.24;
+    if (radius > halfShort) radius = halfShort;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!CGRectEqualToRect(_backdropView.frame, bounds)) {
+        _backdropView.frame = bounds;
+    }
+    if (fabs(_backdropView.layer.cornerRadius - radius) > 0.001) {
+        _backdropView.layer.cornerRadius = radius;
+    }
+    if (!CGRectEqualToRect(_lastShadowBounds, bounds) || fabs(_lastShadowRadius - radius) > 0.01) {
+        _lastShadowBounds = bounds;
+        _lastShadowRadius = radius;
+        self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+    }
+    [CATransaction commit];
+
+    LNGlassBinding *binding = self.binding;
+    if (!binding.hasSlot) {
+        int acquired = LNNotificationAcquireSlot(LNUsedSlots, LN_NOTIF_MAX_SLOTS);
+        if (acquired < 0) return;
+        binding.slot = (uint32_t)acquired;
+        binding.hasSlot = YES;
+        binding.groupName = [NSString stringWithFormat:@"com.ning.liquidnotification.slot.%u", binding.slot];
+        char keyBuf[128];
+        snprintf(keyBuf, sizeof(keyBuf), LN_NOTIF_STATE_SLOT_PREFIX "%u", binding.slot);
+        int token = -1;
+        if (notify_register_check(keyBuf, &token) == NOTIFY_STATUS_OK) {
+            binding.token = token;
+        }
+        binding.needsConfigSync = YES;
+    }
+
+    CGFloat screenScale = self.traitCollection.displayScale;
+    if (screenScale < 1.0) screenScale = self.window.screen.scale;
+    if (screenScale < 1.0) screenScale = 3.0;
+    bool isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    bool isCapsule = self.continuousCapsule || (radius >= halfShort - 0.5);
+
+    uint64_t packed = LNNotificationPackGeometryState((float)w, (float)h, (float)radius,
+                                                      (float)screenScale, isDark, isCapsule);
+    if (packed == 0ULL) return;
+
+    BOOL geometryChanged = (packed != binding.packed);
+    if (geometryChanged) {
+        binding.packed = packed;
+        if (binding.token >= 0) {
+            notify_set_state(binding.token, packed);
+            char keyBuf[128];
+            snprintf(keyBuf, sizeof(keyBuf), LN_NOTIF_STATE_SLOT_PREFIX "%u", binding.slot);
+            notify_post(keyBuf);
+        }
+        binding.variant ^= 1u;
+    }
+
+    NSString *filterName = [NSString stringWithFormat:@LN_NOTIF_FILTER_PREFIX "%u.%s.v%u",
+                            binding.slot, isDark ? "dark" : "light", (unsigned)binding.variant];
+    BOOL probe = (readyState == LN_NOTIF_READY_PROBE_FALLBACK);
+    LNApplyBackdropFilter(binding, filterName, probe);
+}
+
+@end

@@ -64,7 +64,7 @@ def main():
             obj = out / (src.stem + '.o')
             run(tool('clang++') + target + [
                 '-O2', '-fPIC', '-fblocks', '-fobjc-arc', '-std=c++17', '-stdlib=libc++',
-                '-Wall', '-Wextra', '-Werror',
+                '-Wall', '-Wextra', '-Wno-deprecated-declarations', '-Werror',
                 '-I' + str(P / 'src'), '-I' + str(P / 'backboard'), '-I' + str(out),
                 '-c', src, '-o', obj,
             ])

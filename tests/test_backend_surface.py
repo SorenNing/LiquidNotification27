@@ -39,6 +39,12 @@ int main(void) {
     // 1. Wide top notification banner (370x68 @3x = 1110x204)
     check_case("banner_370x68", 1110, 204, NULL, 1110, 204, NULL,
                370, 68, 24, 3.0f, false, false, LNTheseusSurfaceLocal);
+    {
+        uint64_t p = LNNotificationPackGeometryState(370, 68, 24, 3.0f, false, false);
+        LNNotificationGeometryState g = LNNotificationUnpackGeometryState(p);
+        LNTheseusSurfaceMapping m;
+        assert(LNTheseusResolveSurface(1110, 204, 1110, 204, &g, &m) == LNTheseusSurfaceLocal);
+    }
     // 2. Standard notification card (370x96 @3x = 1110x288)
     check_case("card_370x96", 1110, 288, NULL, 1110, 288, NULL,
                370, 96, 24, 3.0f, true, false, LNTheseusSurfaceLocal);

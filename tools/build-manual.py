@@ -84,12 +84,40 @@ def main():
         run(['codesign', '--verify', '--strict', dest])
         shutil.copyfile(P / folder / 'Filter.plist', dylibs / (name + '.plist'))
 
+    # Native iOS Settings PreferenceBundle (pure system PSListController, zero icons).
+    prefs_bundle = stage / prefix / 'Library/PreferenceBundles/LiquidNotificationPrefs.bundle'
+    prefs_bundle.mkdir(parents=True)
+    prefs_loader = stage / prefix / 'Library/PreferenceLoader/Preferences'
+    prefs_loader.mkdir(parents=True)
+    prefs_obj = out / 'LNPrefsController.o'
+    run(tool('clang++') + target + [
+        '-O2', '-fPIC', '-fblocks', '-fobjc-arc', '-std=c++17', '-stdlib=libc++',
+        '-Wall', '-Wextra', '-Wno-deprecated-declarations', '-Werror',
+        '-I' + str(P / 'prefs'), '-I' + str(P / 'src'),
+        '-c', P / 'prefs/LNPrefsController.mm', '-o', prefs_obj,
+    ])
+    prefs_dest = prefs_bundle / 'LiquidNotificationPrefs'
+    prefs_flags = [
+        '-bundle', '-lc++', '-Wl,-undefined,error',
+        '-F' + str(P / 'packaging/stubs'), '-framework', 'Preferences',
+        '-framework', 'Foundation', '-framework', 'UIKit',
+    ]
+    if args.scheme == 'roothide':
+        prefs_flags += ['-L' + str(P / 'packaging/stubs'), '-Wl,-needed-lroothide']
+    run(tool('clang++') + target + prefs_flags + [prefs_obj, '-o', prefs_dest])
+    shutil.copyfile(P / 'prefs/Resources/Info.plist', prefs_bundle / 'Info.plist')
+    shutil.copyfile(P / 'prefs/Resources/Root.plist', prefs_bundle / 'Root.plist')
+    shutil.copyfile(P / 'prefs/Notification27.plist', prefs_loader / 'Notification27.plist')
+    prefs_dest.chmod(0o755)
+    run(['codesign', '--force', '--sign', '-', '--timestamp=none', prefs_bundle])
+    run(['codesign', '--verify', '--strict', '--verbose=4', prefs_bundle])
+
     metadata = stage / 'DEBIAN'
     metadata.mkdir()
     control = (P / 'control').read_text().replace('Architecture: iphoneos-arm64\n', 'Architecture: ' + architecture + '\n')
     if args.scheme == 'roothide':
-        control = control.replace('Depends: mobilesubstrate, firmware (>= 17.0)',
-                                  'Depends: mobilesubstrate, firmware (>= 17.0), roothide (>= 0.0.1)')
+        control = control.replace('Depends: mobilesubstrate, preferenceloader, firmware (>= 17.0)',
+                                  'Depends: mobilesubstrate, preferenceloader, firmware (>= 17.0), roothide (>= 0.0.1)')
     docs = stage / prefix / 'usr/share/doc/com.ning.liquidnotification'
     docs.mkdir(parents=True)
     shutil.copyfile(P / 'NOTICE', docs / 'NOTICE')

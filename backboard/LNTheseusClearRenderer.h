@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "LNNotificationIPC.h"
+#include "LNNotificationPrefs.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -284,6 +285,16 @@ static inline LNTheseusSurfaceStatus LNTheseusResolveSurface(
 
 NS_ASSUME_NONNULL_BEGIN
 
+void LNTheseusBuildClearParamsWithPrefs(float widthPx,
+                                        float heightPx,
+                                        float radiusPt,
+                                        float pixelsPerPoint,
+                                        bool isDark,
+                                        bool continuousCapsule,
+                                        bool hasCoarseBlur,
+                                        const LNNotificationPrefs * _Nullable prefs,
+                                        LNTheseusGlassParams *outParams);
+
 void LNTheseusBuildClearParams(float widthPx,
                                float heightPx,
                                float radiusPt,
@@ -293,6 +304,13 @@ void LNTheseusBuildClearParams(float widthPx,
                                bool hasCoarseBlur,
                                LNTheseusGlassParams *outParams);
 
+void LNTheseusComputeBlurSpecWithPrefs(float pixelsPerPoint,
+                                       const LNNotificationPrefs * _Nullable prefs,
+                                       int32_t * _Nullable outDetailRadius,
+                                       float * _Nullable outDetailSigmaPx,
+                                       int32_t * _Nullable outCoarseRadius,
+                                       float * _Nullable outCoarseSigmaPx);
+
 void LNTheseusComputeBlurSpec(float pixelsPerPoint,
                               int32_t * _Nullable outDetailRadius,
                               float * _Nullable outDetailSigmaPx,
@@ -300,6 +318,17 @@ void LNTheseusComputeBlurSpec(float pixelsPerPoint,
                               float * _Nullable outCoarseSigmaPx);
 
 void LNTheseusComputeGaussianWeights(int32_t radius, float sigma, float *outWeights);
+
+BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
+                                           id<MTLLibrary> _Nullable explicitLibrary,
+                                           id<MTLCommandBuffer> commandBuffer,
+                                           id<MTLTexture> sourceTexture,
+                                           id<MTLTexture> destinationTexture,
+                                           const LNSurfaceRect * _Nullable sourceRect,
+                                           const LNSurfaceRect * _Nullable destinationRect,
+                                           const LNNotificationGeometryState * _Nullable geometry,
+                                           bool isDark,
+                                           const LNNotificationPrefs * _Nullable prefs);
 
 BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                                            id<MTLLibrary> _Nullable explicitLibrary,

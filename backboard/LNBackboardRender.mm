@@ -1,6 +1,7 @@
 #import "LNBackboardRender.h"
 #import "LNTheseusClearRenderer.h"
 #import "LNNotificationIPC.h"
+#import "LNNotificationPrefs.h"
 #import <os/lock.h>
 #include <atomic>
 #include <notify.h>
@@ -16,6 +17,10 @@ static int gStateTokens[LN_NOTIF_MAX_SLOTS] = {};
 static bool gStateRegistered[LN_NOTIF_MAX_SLOTS] = {};
 static bool gHasCachedGeometry[LN_NOTIF_MAX_SLOTS] = {};
 static LNNotificationGeometryState gCachedGeometry[LN_NOTIF_MAX_SLOTS] = {};
+static int gPrefsToken = -1;
+static bool gPrefsRegistered = false;
+static bool gHasCachedPrefs = false;
+static LNNotificationPrefs gCachedPrefs{};
 static std::atomic<ptrdiff_t> gSurfaceBoundsOffset{-1};
 static os_unfair_lock gBoundsProbeLock = OS_UNFAIR_LOCK_INIT;
 static uint32_t gSurfaceCandidateMask = 0u;
@@ -139,6 +144,29 @@ static id ReadObjCField(const void *base, ptrdiff_t offset) {
     uintptr_t raw = ReadField<uintptr_t>(base, offset);
     if (raw < 0x10000u) return nil;
     return (__bridge id)(void *)raw;
+}
+
+static LNNotificationPrefs ReadCurrentPrefs(void) {
+    os_unfair_lock_lock(&gNotifyLock);
+    if (!gPrefsRegistered) {
+        int token = -1;
+        if (notify_register_check(LN_NOTIF_PREFS_CHANGED_NOTIFY, &token) == NOTIFY_STATUS_OK) {
+            gPrefsToken = token;
+            gPrefsRegistered = true;
+        }
+    }
+    int changed = 0;
+    if (gHasCachedPrefs && gPrefsRegistered && gPrefsToken >= 0 &&
+        notify_check(gPrefsToken, &changed) == NOTIFY_STATUS_OK && changed == 0) {
+        LNNotificationPrefs cached = gCachedPrefs;
+        os_unfair_lock_unlock(&gNotifyLock);
+        return cached;
+    }
+    LNNotificationPrefs loaded = LNNotificationLoadPrefs();
+    gCachedPrefs = loaded;
+    gHasCachedPrefs = true;
+    os_unfair_lock_unlock(&gNotifyLock);
+    return loaded;
 }
 
 static LNNotificationGeometryState ReadNotificationGeometry(uint32_t slot) {
@@ -277,7 +305,7 @@ static void LNRenderDiagnostic(LNRenderFailure reason, uint32_t slot, LNRenderSn
             @"commandPresent": @(snapshot.commandPresent), @"commandHasDevice": @(snapshot.commandHasDevice),
             @"commandStatus": @(snapshot.commandStatus), @"sourceChangedByStock": @(snapshot.sourceChangedByStock),
             @"commandChangedByStock": @(snapshot.commandChangedByStock), @"commandChangedByStop": @(snapshot.commandChangedByStop)}];
-        NSDictionary *report = @{@"version": @"0.1.0", @"policy": @"skip-frame-retain-replacement",
+        NSDictionary *report = @{@"version": @"0.1.1", @"policy": @"skip-frame-retain-replacement",
                                   @"events": events};
         NSData *data = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
         [data writeToFile:@LN_NOTIF_RENDER_DIAGNOSTIC_PATH options:NSDataWritingAtomic error:nil];
@@ -388,8 +416,10 @@ static void ExecuteRender(const RenderCall &a) {
     if (cmdStatus != MTLCommandBufferStatusNotEnqueued &&
         cmdStatus != MTLCommandBufferStatusEnqueued) { fail(LNCommandStateUnavailable); return; }
 
-    if (!LNTheseusRenderToDestinationWithRects(device, nil, command, source, destination,
-                                               &srcRect, &dstRect, &geometry, geometry.isDark)) {
+    LNNotificationPrefs activePrefs = ReadCurrentPrefs();
+    if (!LNTheseusRenderToDestinationWithPrefs(device, nil, command, source, destination,
+                                               &srcRect, &dstRect, &geometry, geometry.isDark,
+                                               &activePrefs)) {
         fail(LNEncodeUnavailable); return;
     }
     // This buffer belongs to QuartzCore and may contain other plugins' work.
@@ -463,6 +493,10 @@ void LNBackboardRenderShutdown(void) {
         gStateTokens[i] = -1;
         gHasCachedGeometry[i] = false;
     }
+    if (gPrefsRegistered && gPrefsToken >= 0) notify_cancel(gPrefsToken);
+    gPrefsRegistered = false;
+    gPrefsToken = -1;
+    gHasCachedPrefs = false;
     os_unfair_lock_unlock(&gNotifyLock);
     os_unfair_lock_lock(&gBoundsProbeLock);
     gSurfaceBoundsOffset.store(-1, std::memory_order_release);

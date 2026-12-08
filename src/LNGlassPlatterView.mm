@@ -1,5 +1,6 @@
 #import "LNGlassPlatterView.h"
 #import "LNNotificationIPC.h"
+#import "LNNotificationPrefs.h"
 #include "LNNotificationSlots.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -13,8 +14,15 @@
 @class LNGlassBinding;
 @class LNBackdropView;
 
+@interface LNGlassPlatterView (LNPrefsInternal)
+- (void)ln_applyShadowPrefs;
+- (void)ln_reloadPrefs;
+@end
+
 static bool LNUsedSlots[LN_NOTIF_MAX_SLOTS] = {};
 static char LNLayerBindingKey;
+static LNNotificationPrefs LNFrontPrefs;
+static BOOL LNFrontPrefsLoaded = NO;
 
 static IMP LNOriginalFilters = NULL;
 static IMP LNOriginalEnabled = NULL;
@@ -61,6 +69,9 @@ static void LNRefreshReadyStateFromNotify(void);
 static void LNBackboardStateDarwinCallback(CFNotificationCenterRef center, void *observer,
                                            CFStringRef name, const void *object,
                                            CFDictionaryRef userInfo);
+static void LNPrefsChangedDarwinCallback(CFNotificationCenterRef center, void *observer,
+                                         CFStringRef name, const void *object,
+                                         CFDictionaryRef userInfo);
 static void LNEnsureBackboardObserver(void);
 
 static Class LNBackdropLayerClass(void) {
@@ -446,11 +457,27 @@ static void LNBackboardStateDarwinCallback(__unused CFNotificationCenterRef cent
     });
 }
 
+static void LNPrefsChangedDarwinCallback(__unused CFNotificationCenterRef center,
+                                         __unused void *observer,
+                                         __unused CFStringRef name,
+                                         __unused const void *object,
+                                         __unused CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LNFrontPrefs = LNNotificationLoadPrefs();
+        LNFrontPrefsLoaded = YES;
+        for (LNGlassPlatterView *view in LNLiveViews.allObjects) {
+            [view ln_reloadPrefs];
+        }
+    });
+}
+
 static void LNEnsureBackboardObserver(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         LNLiveViews = [NSHashTable weakObjectsHashTable];
         LNStateCallbacks = [NSMutableArray array];
+        LNFrontPrefs = LNNotificationLoadPrefs();
+        LNFrontPrefsLoaded = YES;
         LNRefreshReadyStateFromNotify();
         CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
         CFNotificationCenterAddObserver(darwin, &LNReadyToken, LNBackboardStateDarwinCallback,
@@ -458,6 +485,9 @@ static void LNEnsureBackboardObserver(void) {
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(darwin, &LNReadyToken, LNBackboardStateDarwinCallback,
                                         CFSTR(LN_NOTIF_BACKBOARD_SAFEMODE_NOTIFY), NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(darwin, &LNReadyToken, LNPrefsChangedDarwinCallback,
+                                        CFSTR(LN_NOTIF_PREFS_CHANGED_NOTIFY), NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     });
 }
@@ -510,11 +540,9 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
         self.userInteractionEnabled = NO;
         self.accessibilityElementsHidden = YES;
 
-        // Match Folder 27 0.1.14 native external shadow on unclipped host layer.
+        // Live configurable external shadow on unclipped host layer (default = Folder 27 0.1.14).
         self.layer.shadowColor = UIColor.blackColor.CGColor;
-        self.layer.shadowOpacity = 0.0156f;
-        self.layer.shadowRadius = 2.8;
-        self.layer.shadowOffset = CGSizeMake(0.0, 8.03);
+        [self ln_applyShadowPrefs];
 
         _backdropView = [[LNBackdropView alloc] initWithFrame:self.bounds];
         _backdropView.backgroundColor = UIColor.clearColor;
@@ -548,6 +576,28 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
             binding.token = -1;
             LNReleaseSlotDeferred(slot, token);
         }
+    }
+}
+
+- (void)ln_applyShadowPrefs {
+    if (!LNFrontPrefsLoaded) {
+        LNFrontPrefs = LNNotificationLoadPrefs();
+        LNFrontPrefsLoaded = YES;
+    }
+    self.layer.shadowOpacity = LNPrefsShadowOpacity(&LNFrontPrefs);
+    self.layer.shadowRadius = (CGFloat)LNPrefsShadowRadiusPt(&LNFrontPrefs);
+    self.layer.shadowOffset = CGSizeMake(0.0, (CGFloat)LNPrefsShadowOffsetYPt(&LNFrontPrefs));
+}
+
+- (void)ln_reloadPrefs {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self ln_applyShadowPrefs];
+    [CATransaction commit];
+    if (self.binding && self.binding.active) {
+        self.binding.variant ^= 1u;
+        self.binding.needsConfigSync = YES;
+        [self ln_refreshGeometry];
     }
 }
 

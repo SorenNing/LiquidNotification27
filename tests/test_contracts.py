@@ -1,9 +1,29 @@
 #!/usr/bin/env python3
-"""Contract and isolation checks for Notification 27 (LiquidNotification27)."""
+"""Contract, isolation, and native Settings checks for Notification 27 (LiquidNotification27)."""
 from pathlib import Path
 import importlib.util, json, plistlib, tempfile
 
 P = Path(__file__).resolve().parents[1]
+
+EXPECTED_SLIDER_KEYS = [
+    'blurStrength',
+    'blurOpacity',
+    'innerRefraction',
+    'innerRefractionHeight',
+    'outerRefraction',
+    'edgeWidth',
+    'chromaticSpread',
+    'faceLift',
+    'colorSaturation',
+    'faceFillTint',
+    'edgeGlowStrength',
+    'highlightBoost',
+    'edgeDarkStrength',
+    'innerSoftShade',
+    'shadowOpacity',
+    'shadowRadius',
+    'shadowOffsetY',
+]
 
 
 def main():
@@ -11,16 +31,22 @@ def main():
     ctrl = dict(line.split(': ', 1) for line in (P / 'control').read_text().splitlines() if ': ' in line)
     assert ctrl['Package'] == cfg['package'] == 'com.ning.liquidnotification'
     assert ctrl['Name'] == cfg['displayName'] == 'Notification 27'
-    assert ctrl['Version'] == cfg['version'] == '0.1.0'
+    assert ctrl['Version'] == cfg['version'] == '0.1.1'
     assert ctrl['Author'] == 'Ning' and ctrl['Maintainer'] == 'Ning'
     assert ctrl['Conflicts'] == 'com.ning.notificationplatterglass'
+    assert 'preferenceloader' in ctrl['Depends']
+    assert 'Icon' not in ctrl, 'No Icon field allowed in control'
+
+    # No icon PNG assets anywhere in repository
+    pngs = [str(p.relative_to(P)) for p in P.rglob('*.png') if '.git' not in p.parts]
+    assert not pngs, f'Unexpected PNG icon files: {pngs}'
 
     # Process filters strictly scoped
     assert plistlib.loads((P / 'src/Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.springboard']}}
     assert plistlib.loads((P / 'backboard/Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.backboardd']}}
 
     # Zero legacy GF / Folder symbol leakage in production code
-    for folder in ('src', 'backboard'):
+    for folder in ('src', 'backboard', 'prefs'):
         for f in (P / folder).glob('*'):
             if f.suffix not in ('.h', '.mm', '.m'):
                 continue
@@ -34,14 +60,55 @@ def main():
     assert 'MTLLoadActionLoad' in renderer and 'MTLLoadActionDontCare' in renderer
     platter_view = (P / 'src/LNGlassPlatterView.mm').read_text()
     assert 'LNSetIfChanged(layer, @"ignoresScreenClip", @NO)' in platter_view
-    assert 'shadowOpacity = 0.0156f' in platter_view
+    assert 'LNPrefsShadowOpacity' in platter_view
     assert 'LNBackboardReadyState' in platter_view
+    assert 'LN_NOTIF_PREFS_CHANGED_NOTIFY' in platter_view
 
     # Fail-closed guard in hooks and action glass
     hooks = (P / 'src/LNNotificationHooks.mm').read_text()
     actions = (P / 'src/LNActionGlass.mm').read_text()
     assert 'LNBackboardIsReady()' in hooks and 'LNBackboardIsReady()' in actions
     assert 'LNRestoreAllMaterials()' in hooks and 'LNRestoreAllActionGlass()' in hooks
+
+    # Native system Settings bundle contracts (pure PSListController, 17 titled sliders, 0..100 default 50, zero icons)
+    info = plistlib.loads((P / 'prefs/Resources/Info.plist').read_bytes())
+    assert info['CFBundleExecutable'] == 'LiquidNotificationPrefs'
+    assert info['CFBundleShortVersionString'] == '0.1.1'
+    assert info['CFBundleVersion'] == '0.1.1'
+    assert info['NSPrincipalClass'] == 'LNPrefsController'
+
+    entry = plistlib.loads((P / 'prefs/Notification27.plist').read_bytes())['entry']
+    assert entry['bundle'] == 'LiquidNotificationPrefs'
+    assert entry['detail'] == 'LNPrefsController'
+    assert entry['isController'] is True
+    assert 'icon' not in entry, 'PreferenceLoader entry must have no icon'
+
+    root = plistlib.loads((P / 'prefs/Resources/Root.plist').read_bytes())
+    items = root['items']
+    found_keys = []
+    for idx, item in enumerate(items):
+        assert 'icon' not in item, f'Root.plist item must not include icon: {item}'
+        assert item['cell'] in ('PSGroupCell', 'PSStaticTextCell', 'PSSliderCell', 'PSButtonCell'), \
+            f'Only standard system Settings cells allowed, got: {item["cell"]}'
+        if item['cell'] == 'PSSliderCell':
+            assert idx > 0, f'Slider at index 0 has no caption: {item["key"]}'
+            caption = items[idx - 1]
+            assert caption['cell'] == 'PSStaticTextCell' and caption.get('label'), \
+                f'Slider must be immediately preceded by PSStaticTextCell title: {item["key"]}'
+            assert not ({'key', 'defaults', 'get', 'set'} & set(caption.keys())), \
+                f'Caption cell must not carry preference keys: {caption}'
+            assert item['min'] == 0 and item['max'] == 100 and item['default'] == 50, \
+                f'Slider must have min=0, max=100, default=50: {item["key"]}'
+            assert item.get('showValue') is True, f'Slider must enable showValue: {item["key"]}'
+            found_keys.append(item['key'])
+    assert found_keys == EXPECTED_SLIDER_KEYS, f'Slider keys mismatch: {found_keys}'
+
+    prefs_ctrl = (P / 'prefs/LNPrefsController.mm').read_text()
+    assert 'valueForKey:@"_specifiers"' in prefs_ctrl and 'setValue:specifiers forKey:@"_specifiers"' in prefs_ctrl
+    assert 'LNNotificationSavePrefs' in prefs_ctrl
+    assert 'resetToDefaults:' in prefs_ctrl
+    for key in EXPECTED_SLIDER_KEYS:
+        assert f'"{key}"' in prefs_ctrl, f'Slider key missing from LNPrefsController.mm: {key}'
 
     # Lighting generator patches cleanly without modifying Vendor
     spec = importlib.util.spec_from_file_location('notification_lighting', P / 'tools/notification-lighting.py')
@@ -50,10 +117,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         proof = lighting.build(Path(tmp) / 'out.metal')
         assert proof['gain'] == 1.3 and proof['edgeGlowMix'] == 0.8
+        assert proof['dynamicSliderUniforms'] == 'flexBigBlue'
         assert proof['topBottomBlackLineRemoved'] is True
         assert proof['patchSites'] == 7
 
-    print('CONTRACTS OK: Notification 27 0.1.0 isolation & Folder 27 0.1.14 invariants verified')
+    print('CONTRACTS OK: Notification 27 0.1.1 isolation, 17-slider native Settings & Folder 27 invariants verified')
 
 
 if __name__ == '__main__':

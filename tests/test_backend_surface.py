@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile and execute production surface-mapping and IPC geometry checks for Notification 27."""
+"""Compile and execute production surface-mapping, IPC geometry, and 17-slider prefs checks."""
 from pathlib import Path
 import subprocess, tempfile
 
@@ -12,9 +12,14 @@ HARNESS = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include "LNNotificationIPC.h"
+#include "LNNotificationPrefs.h"
 #include "LNNotificationSlots.h"
 
 __SURFACE_MAPPING__
+
+static bool nearf(float a, float b) {
+    return fabsf(a - b) < 1e-4f;
+}
 
 static void check_case(const char *label,
                        uint64_t srcW, uint64_t srcH, const LNSurfaceRect *sr,
@@ -35,7 +40,72 @@ static void check_case(const char *label,
     }
 }
 
+static void check_all_17_prefs(void) {
+    LNNotificationPrefs def = LNNotificationDefaultPrefs();
+    assert(def.magic == LN_NOTIF_PREFS_MAGIC && def.version == LN_NOTIF_PREFS_VERSION);
+    assert(def.blurStrength == 50 && def.blurOpacity == 50);
+    assert(def.innerRefraction == 50 && def.innerRefractionHeight == 50 && def.outerRefraction == 50);
+    assert(def.edgeWidth == 50 && def.chromaticSpread == 50);
+    assert(def.faceLift == 50 && def.colorSaturation == 50 && def.faceFillTint == 50);
+    assert(def.edgeGlowStrength == 50 && def.highlightBoost == 50);
+    assert(def.edgeDarkStrength == 50 && def.innerSoftShade == 50);
+    assert(def.shadowOpacity == 50 && def.shadowRadius == 50 && def.shadowOffsetY == 50);
+
+    // Verify default 50 matches Folder 27 0.1.14 / Notification 27 0.1.0 exactly
+    assert(nearf(LNPrefsBlurSigmaPt(&def), 1.31f));
+    assert(nearf(LNPrefsBlurOpacityCenter(&def), 1.0f));
+    assert(nearf(LNPrefsBlurOpacityEdge(&def), 0.5f));
+    assert(nearf(LNPrefsInnerRefractionScale(&def), 1.0f));
+    assert(nearf(LNPrefsInnerRefractionHeightScale(&def), 1.0f));
+    assert(nearf(LNPrefsOuterRefractionShare(&def), 0.12f));
+    assert(nearf(LNPrefsOuterRefractionScale(&def), 1.0f));
+    assert(nearf(LNPrefsEdgeWidthPt(&def), 10.0f));
+    assert(nearf(LNPrefsChromaticSplitPt(&def), 1.5f));
+    assert(nearf(LNPrefsFaceBlackLift(&def), 0.125f));
+    assert(nearf(LNPrefsFaceWhiteGain(&def), 1.08f));
+    assert(nearf(LNPrefsLuminanceLift(&def), 31.0f / 255.0f));
+    assert(nearf(LNPrefsColorSaturation(&def), 1.06f));
+    float r = 1, g = 1, b = 1, a = 1;
+    LNPrefsFaceFillRGBA(&def, &r, &g, &b, &a);
+    assert(nearf(a, 0.0f));
+    assert(nearf(LNPrefsEdgeGlowGain(&def), 1.3f));
+    assert(nearf(LNPrefsEdgeGlowMix(&def), 0.8f));
+    assert(nearf(LNPrefsHighlightGain(&def), 1.2666f));
+    assert(nearf(LNPrefsHighlightBias(&def), 0.20f));
+    assert(nearf(LNPrefsEdgeDarkGain(&def), 1.3f));
+    assert(nearf(LNPrefsInnerSoftShadeGain(&def), 1.0f));
+    assert(nearf(LNPrefsShadowOpacity(&def), 0.0156f));
+    assert(nearf(LNPrefsShadowRadiusPt(&def), 2.8f));
+    assert(nearf(LNPrefsShadowOffsetYPt(&def), 8.03f));
+
+    // Verify 0 endpoints disable effects cleanly and 100 endpoints clamp safely
+    LNNotificationPrefs lo = def;
+    memset(&lo.blurStrength, 0, 17);
+    assert(nearf(LNPrefsBlurSigmaPt(&lo), 0.0f));
+    assert(nearf(LNPrefsBlurOpacityCenter(&lo), 0.0f));
+    assert(nearf(LNPrefsInnerRefractionScale(&lo), 0.0f));
+    assert(nearf(LNPrefsOuterRefractionShare(&lo), 0.0f));
+    assert(nearf(LNPrefsChromaticSplitPt(&lo), 0.0f));
+    assert(nearf(LNPrefsEdgeGlowGain(&lo), 0.0f));
+    assert(nearf(LNPrefsEdgeDarkGain(&lo), 0.0f));
+    assert(nearf(LNPrefsInnerSoftShadeGain(&lo), 0.0f));
+    assert(nearf(LNPrefsShadowOpacity(&lo), 0.0f));
+    LNPrefsFaceFillRGBA(&lo, &r, &g, &b, &a);
+    assert(r < 0.2f && nearf(a, 0.55f));
+
+    LNNotificationPrefs hi = def;
+    memset(&hi.blurStrength, 250, 17);
+    LNNotificationSanitizePrefs(&hi);
+    assert(hi.blurStrength == 100 && hi.shadowOffsetY == 100);
+    assert(nearf(LNPrefsBlurSigmaPt(&hi), 5.24f));
+    assert(nearf(LNPrefsShadowOpacity(&hi), 0.18f));
+    assert(nearf(LNPrefsShadowOffsetYPt(&hi), 16.06f));
+    LNPrefsFaceFillRGBA(&hi, &r, &g, &b, &a);
+    assert(r > 0.9f && nearf(a, 0.55f));
+}
+
 int main(void) {
+    check_all_17_prefs();
     // 1. Wide top notification banner (370x68 @3x = 1110x204)
     check_case("banner_370x68", 1110, 204, NULL, 1110, 204, NULL,
                370, 68, 24, 3.0f, false, false, LNTheseusSurfaceLocal);
@@ -84,7 +154,7 @@ int main(void) {
     LNNotificationReleaseSlot(used, LN_NOTIF_MAX_SLOTS, 42);
     assert(LNNotificationAcquireSlot(used, LN_NOTIF_MAX_SLOTS) == 42);
 
-    printf("BACKEND SURFACE & IPC OK: 10 notification surface cases + 512-slot lifecycle passed\n");
+    printf("BACKEND SURFACE, IPC & 17-SLIDER PREFS OK\n");
     return 0;
 }
 '''

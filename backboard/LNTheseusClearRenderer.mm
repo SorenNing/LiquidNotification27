@@ -46,10 +46,11 @@ struct RenderUniformSet {
 
 static RenderUniformSet BuildRenderUniformSet(const LNRenderUniformKey &key) {
     RenderUniformSet value{};
-    LNTheseusComputeBlurSpec(key.blurScale, &value.detailRadius, &value.detailSigma,
-                             &value.coarseRadius, &value.coarseSigma);
-    LNTheseusBuildClearParams(key.width, key.height, key.radius, key.scale,
-                              key.isDark, key.continuousCapsule, true, &value.glass);
+    LNTheseusComputeBlurSpecWithPrefs(key.blurScale, &key.prefs, &value.detailRadius, &value.detailSigma,
+                                      &value.coarseRadius, &value.coarseSigma);
+    bool hasBlur = (value.detailRadius > 0);
+    LNTheseusBuildClearParamsWithPrefs(key.width, key.height, key.radius, key.scale,
+                                       key.isDark, key.continuousCapsule, hasBlur, &key.prefs, &value.glass);
     return value;
 }
 
@@ -95,7 +96,6 @@ static uint64_t gCmdScratchSeq = 0;
 
 static constexpr float kTintSpectrum = 0.5f;
 static constexpr float kBlurSoftnessPt = 0.33f;
-static constexpr float kClearFullBlurSigmaPt = 1.31f;
 static constexpr float kClearDetailShare = 0.5f;
 static constexpr float kClearCoarseShare = 1.0f;
 static constexpr size_t kMaxPooledTextures = 48;
@@ -432,13 +432,23 @@ static bool EncodeCropPass(id<MTLCommandBuffer> commandBuffer,
 
 } // namespace
 
-void LNTheseusComputeBlurSpec(float pixelsPerPoint,
-                              int32_t *outDetailRadius,
-                              float *outDetailSigmaPx,
-                              int32_t *outCoarseRadius,
-                              float *outCoarseSigmaPx) {
+void LNTheseusComputeBlurSpecWithPrefs(float pixelsPerPoint,
+                                       const LNNotificationPrefs *prefs,
+                                       int32_t *outDetailRadius,
+                                       float *outDetailSigmaPx,
+                                       int32_t *outCoarseRadius,
+                                       float *outCoarseSigmaPx) {
+    LNNotificationPrefs active = prefs ? *prefs : LNNotificationDefaultPrefs();
+    float baseSigmaPt = LNPrefsBlurSigmaPt(&active);
+    if (baseSigmaPt <= 0.001f) {
+        if (outDetailRadius) *outDetailRadius = 0;
+        if (outDetailSigmaPx) *outDetailSigmaPx = 0.01f;
+        if (outCoarseRadius) *outCoarseRadius = 0;
+        if (outCoarseSigmaPx) *outCoarseSigmaPx = 0.01f;
+        return;
+    }
     float scale = fminf(fmaxf(pixelsPerPoint, 0.5f), 4.0f);
-    float fullSigmaPt = kClearFullBlurSigmaPt * fminf(fmaxf(kTintSpectrum * 2.0f, 0.0f), 1.0f);
+    float fullSigmaPt = baseSigmaPt * fminf(fmaxf(kTintSpectrum * 2.0f, 0.0f), 1.0f);
     float detailSigmaPt = hypotf(fullSigmaPt * kClearDetailShare, kBlurSoftnessPt);
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
 
@@ -462,6 +472,15 @@ void LNTheseusComputeBlurSpec(float pixelsPerPoint,
     if (outCoarseSigmaPx) *outCoarseSigmaPx = coarseEffectiveSigma;
 }
 
+void LNTheseusComputeBlurSpec(float pixelsPerPoint,
+                              int32_t *outDetailRadius,
+                              float *outDetailSigmaPx,
+                              int32_t *outCoarseRadius,
+                              float *outCoarseSigmaPx) {
+    LNTheseusComputeBlurSpecWithPrefs(pixelsPerPoint, nullptr, outDetailRadius, outDetailSigmaPx,
+                                      outCoarseRadius, outCoarseSigmaPx);
+}
+
 void LNTheseusComputeGaussianWeights(int32_t radius, float sigma, float *outWeights) {
     if (!outWeights) return;
     if (radius <= 0 || sigma <= 0.0f || !isfinite(sigma)) {
@@ -479,39 +498,48 @@ void LNTheseusComputeGaussianWeights(int32_t radius, float sigma, float *outWeig
     for (int32_t i = 0; i <= radius; ++i) outWeights[i] *= invSum;
 }
 
-void LNTheseusBuildClearParams(float widthPx,
-                               float heightPx,
-                               float radiusPt,
-                               float pixelsPerPoint,
-                               bool isDark,
-                               bool continuousCapsule,
-                               bool hasCoarseBlur,
-                               LNTheseusGlassParams *outParams) {
+void LNTheseusBuildClearParamsWithPrefs(float widthPx,
+                                        float heightPx,
+                                        float radiusPt,
+                                        float pixelsPerPoint,
+                                        bool isDark,
+                                        bool continuousCapsule,
+                                        bool hasCoarseBlur,
+                                        const LNNotificationPrefs *prefs,
+                                        LNTheseusGlassParams *outParams) {
     if (!outParams) return;
     memset(outParams, 0, sizeof(*outParams));
+    LNNotificationPrefs active = prefs ? *prefs : LNNotificationDefaultPrefs();
 
     float scale = fminf(fmaxf(pixelsPerPoint, 0.5f), 4.0f);
     float wPx = fmaxf(widthPx, 1.0f);
     float hPx = fmaxf(heightPx, 1.0f);
     float shortSidePt = fminf(wPx, hPx) / scale;
     float clampedRadiusPt = fminf(fmaxf(radiusPt, 0.01f), shortSidePt * 0.5f);
-    float fullSigmaPt = kClearFullBlurSigmaPt * fminf(fmaxf(kTintSpectrum * 2.0f, 0.0f), 1.0f);
+    float baseSigmaPt = LNPrefsBlurSigmaPt(&active);
+    float fullSigmaPt = baseSigmaPt * fminf(fmaxf(kTintSpectrum * 2.0f, 0.0f), 1.0f);
     float detailSigmaPt = hypotf(fullSigmaPt * kClearDetailShare, kBlurSoftnessPt);
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
     float dropShadowSigmaPt = 0.699f * fminf(fmaxf(4.0f + (shortSidePt - 64.0f) * 5.0f / 24.0f, 4.0f), 24.0f);
 
-    float innerAmountPt = fminf(0.65f * shortSidePt, 60.0f);
-    float innerHeightPt = fminf(0.36f * shortSidePt, 20.0f);
-    float outerAmountPt = fmaxf(16.0f, shortSidePt * 0.25f);
+    float innerAmountPt = fminf(0.65f * shortSidePt, 60.0f) * LNPrefsInnerRefractionScale(&active);
+    float innerHeightPt = fminf(0.36f * shortSidePt, 20.0f) * LNPrefsInnerRefractionHeightScale(&active);
+    float outerScale = LNPrefsOuterRefractionScale(&active);
+    float outerAmountPt = fmaxf(16.0f, shortSidePt * 0.25f) * outerScale;
     float outerHeightPt = fmaxf(16.0f, shortSidePt * 0.2f);
+    float outerShare = LNPrefsOuterRefractionShare(&active);
+    float edgeWidthPt = LNPrefsEdgeWidthPt(&active);
+    float chromaticSplitPt = LNPrefsChromaticSplitPt(&active);
 
-    // Matches TheseusConfiguration.clear + LNClearView.configure (bandBias = 0, padding = 0, iOS27).
+    float fillR = 0.0f, fillG = 0.0f, fillB = 0.0f, fillA = 0.0f;
+    LNPrefsFaceFillRGBA(&active, &fillR, &fillG, &fillB, &fillA);
+
     outParams->viewSize = simd_make_float2(wPx, hPx);
     outParams->cornerRadius = -clampedRadiusPt * scale;
     outParams->opacity = 1.0f;
-    outParams->edgeWidth = 10.0f * scale;
+    outParams->edgeWidth = edgeWidthPt * scale;
     outParams->iorFactor = 1.2f;
-    outParams->luminanceLift = 31.0f / 255.0f;
+    outParams->luminanceLift = LNPrefsLuminanceLift(&active);
     outParams->rimGlow = 0.3f;
     outParams->lensRiseStart = 0.05f;
     outParams->lensRiseEnd = 0.19f;
@@ -520,7 +548,7 @@ void LNTheseusBuildClearParams(float widthPx,
     outParams->lensFrost = 0.5f;
     outParams->lensContour = isDark ? 0.23f : 0.235f;
     outParams->oppositeFalloff = 0.6f;
-    outParams->chromaticSpread = 2.0f;
+    outParams->chromaticSpread = chromaticSplitPt;
     outParams->mirrorMode = 0.0f;
     outParams->bodyPole = isDark ? 0.1125f : 0.99f;
     outParams->stretchScale = simd_make_float2(1.0f, 1.0f);
@@ -553,7 +581,10 @@ void LNTheseusBuildClearParams(float widthPx,
 
     outParams->chainWarp = simd_make_float4(0.0f, 36.0f * scale, 0.8f * scale, 1.0f);
     outParams->chainItems = simd_make_float4(0.0f, 0.0f, 11.2f * scale, 0.5f);
-    outParams->chainSplit = simd_make_float4(0.0f, 9.0f * scale, 3.0f * scale, 2.0f);
+    outParams->chainSplit = simd_make_float4(chromaticSplitPt * scale,
+                                             fmaxf(edgeWidthPt * 0.9f, 3.0f) * scale,
+                                             3.0f * scale,
+                                             (baseSigmaPt > 0.001f) ? 2.0f : 1.0f);
     outParams->chainInner = simd_make_float4(innerAmountPt * scale, innerHeightPt * scale, 0.0f, 0.0f);
     outParams->tintModel = isDark
         ? simd_make_float4(0.0f, 0.0f, 0.103f, 0.146f)
@@ -561,22 +592,53 @@ void LNTheseusBuildClearParams(float widthPx,
 
     outParams->glassRim = simd_make_float4(1.0f, 1.30900f, 0.0f, 0.0f);
     outParams->glassShadow = simd_make_float4(0.0f, 0.0f, dropShadowSigmaPt * scale, 8.03f * scale);
-    outParams->glassHighlight = simd_make_float4(1.2666f, 1.0528f, 0.2f, isDark ? 0.0f : 1.0f);
+    outParams->glassHighlight = simd_make_float4(LNPrefsHighlightGain(&active),
+                                                 1.0528f,
+                                                 LNPrefsHighlightBias(&active),
+                                                 isDark ? 0.0f : 1.0f);
     outParams->glassScale = simd_make_float4(scale, 0.0f, 0.0f, 0.0f);
-    outParams->glassBlur = simd_make_float4(0.0f, 0.0f, isDark ? 1.0f : 0.0f, hasCoarseBlur ? 1.0f : 0.0f);
-    outParams->glassBlurOpacity = simd_make_float4(1.0f, 0.5f, 0.5f, (shortSidePt * 0.5f) * scale);
+    outParams->glassBlur = simd_make_float4(0.0f, 0.0f, isDark ? 1.0f : 0.0f,
+                                            (hasCoarseBlur && baseSigmaPt > 0.001f) ? 1.0f : 0.0f);
+    outParams->glassBlurOpacity = simd_make_float4(LNPrefsBlurOpacityCenter(&active),
+                                                   LNPrefsBlurOpacityEdge(&active),
+                                                   LNPrefsBlurOpacityEdge(&active),
+                                                   (shortSidePt * 0.5f) * scale);
     outParams->glassBlurSigma = simd_make_float4(fullSigmaPt * scale,
                                                  kBlurSoftnessPt * scale,
                                                  detailSigmaPt * scale,
                                                  coarseSigmaPt * scale);
-    outParams->glassFace = simd_make_float4(0.125f, 1.08f, 1.06f, 1.0f);
-    outParams->glassFaceFill = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    outParams->glassOuter = simd_make_float4(outerAmountPt * scale, outerHeightPt * scale, 0.0f, scale);
+    outParams->glassFace = simd_make_float4(LNPrefsFaceBlackLift(&active),
+                                            LNPrefsFaceWhiteGain(&active),
+                                            LNPrefsColorSaturation(&active),
+                                            1.0f);
+    outParams->glassFaceFill = simd_make_float4(fillR, fillG, fillB, fillA);
+    outParams->glassOuter = simd_make_float4(outerAmountPt * scale,
+                                             outerHeightPt * scale,
+                                             outerShare,
+                                             fmaxf(edgeWidthPt, 1.0f) * scale);
     outParams->glassTintRed = simd_make_float4(0.3125f, 0.0f, 0.0f, -0.25f);
     outParams->glassTintGreen = simd_make_float4(0.0f, 0.3125f, 0.0f, -0.25f);
     outParams->glassTintBlue = simd_make_float4(0.0f, 0.0f, 0.3125f, -0.25f);
     outParams->bodyCurveInfo = simd_make_float4(0.0f, 0.0f, 1.0f, 0.0f);
     outParams->lens26Items = simd_make_float4(11.2f * scale, 0.0f, 0.0f, 0.0f);
+    // Live shader lighting controls (unused by Theseus while flexGlow.x == 0).
+    outParams->flexBigBlue = simd_make_float4(LNPrefsEdgeDarkGain(&active),
+                                              LNPrefsEdgeGlowGain(&active),
+                                              LNPrefsEdgeGlowMix(&active),
+                                              LNPrefsInnerSoftShadeGain(&active));
+}
+
+void LNTheseusBuildClearParams(float widthPx,
+                               float heightPx,
+                               float radiusPt,
+                               float pixelsPerPoint,
+                               bool isDark,
+                               bool continuousCapsule,
+                               bool hasCoarseBlur,
+                               LNTheseusGlassParams *outParams) {
+    LNTheseusBuildClearParamsWithPrefs(widthPx, heightPx, radiusPt, pixelsPerPoint,
+                                       isDark, continuousCapsule, hasCoarseBlur,
+                                       nullptr, outParams);
 }
 
 BOOL LNTheseusRenderToDestination(id<MTLDevice> device,
@@ -600,6 +662,22 @@ BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                                            const LNSurfaceRect *destinationRect,
                                            const LNNotificationGeometryState *geometry,
                                            bool isDark) {
+    return LNTheseusRenderToDestinationWithPrefs(device, explicitLibrary, commandBuffer,
+                                                 sourceTexture, destinationTexture,
+                                                 sourceRect, destinationRect,
+                                                 geometry, isDark, nullptr);
+}
+
+BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
+                                           id<MTLLibrary> explicitLibrary,
+                                           id<MTLCommandBuffer> commandBuffer,
+                                           id<MTLTexture> sourceTexture,
+                                           id<MTLTexture> destinationTexture,
+                                           const LNSurfaceRect *sourceRect,
+                                           const LNSurfaceRect *destinationRect,
+                                           const LNNotificationGeometryState *geometry,
+                                           bool isDark,
+                                           const LNNotificationPrefs *prefs) {
     if (!device || !commandBuffer || !sourceTexture || !destinationTexture) return NO;
     // Unknown (0) is Metal's unrestricted/default usage, not an empty allowlist.
     if (sourceTexture.usage != MTLTextureUsageUnknown &&
@@ -654,8 +732,11 @@ BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
 
     MTLPixelFormat destFormat = destinationTexture.pixelFormat;
     MTLPixelFormat scratchFormat = destFormat;
+    LNNotificationPrefs activePrefs = prefs ? *prefs : LNNotificationDefaultPrefs();
+    LNNotificationSanitizePrefs(&activePrefs);
 
     RenderUniformSet uniforms{};
+    bool needsBlur = true;
     PipelineSet pipes{};
     id<MTLBuffer> quadBuffer = nil;
     id<MTLTexture> clearTex = nil;
@@ -678,31 +759,38 @@ BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         clearTex = EnsureClearTextureLocked(device);
         if (!quadBuffer || !clearTex) return NO;
 
-        // Metal executes render passes sequentially within one MTLCommandBuffer, and
-        // Passes 1-4 overwrite scratch textures with MTLLoadActionDontCare before Pass 5
-        // reads them. Reuse the same scratch triple across same-sized folders in the
-        // same frame/commandBuffer to cut VRAM churn and completion handlers by ~80-90%.
-        if (gActiveCmdScratch) {
-            for (const auto &entry : *gActiveCmdScratch) {
-                if (entry.cmdKey == cmdKey && entry.width == blurW && entry.height == blurH &&
-                    (entry.format == scratchFormat || entry.format == MTLPixelFormatBGRA8Unorm)) {
-                    scratchFormat = entry.format;
-                    scratchA = entry.scratchA;
-                    detailTex = entry.detailTex;
-                    coarseTex = entry.coarseTex;
-                    break;
+        const LNRenderUniformKey uKey{vpW, vpH, radiusPt, pixelsPerPoint, blurPixelsPerPoint,
+                                      isDark, continuousCapsule, activePrefs};
+        uniforms = gUniformCache.get(uKey, BuildRenderUniformSet);
+        needsBlur = (uniforms.detailRadius > 0 && uniforms.coarseRadius > 0);
+
+        bool checkedOutTriple = false;
+        if (needsBlur) {
+            // Metal executes render passes sequentially within one MTLCommandBuffer, and
+            // Passes 1-4 overwrite scratch textures with MTLLoadActionDontCare before Pass 5
+            // reads them. Reuse the same scratch triple across same-sized surfaces in the
+            // same frame/commandBuffer to cut VRAM churn and completion handlers by ~80-90%.
+            if (gActiveCmdScratch) {
+                for (const auto &entry : *gActiveCmdScratch) {
+                    if (entry.cmdKey == cmdKey && entry.width == blurW && entry.height == blurH &&
+                        (entry.format == scratchFormat || entry.format == MTLPixelFormatBGRA8Unorm)) {
+                        scratchFormat = entry.format;
+                        scratchA = entry.scratchA;
+                        detailTex = entry.detailTex;
+                        coarseTex = entry.coarseTex;
+                        break;
+                    }
                 }
             }
-        }
-        bool checkedOutTriple = false;
-        if (!scratchA) {
-            scratchA = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-            if (!scratchA && scratchFormat != MTLPixelFormatBGRA8Unorm) {
-                scratchFormat = MTLPixelFormatBGRA8Unorm;
+            if (!scratchA) {
                 scratchA = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
+                if (!scratchA && scratchFormat != MTLPixelFormatBGRA8Unorm) {
+                    scratchFormat = MTLPixelFormatBGRA8Unorm;
+                    scratchA = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
+                }
+                if (!scratchA) return NO;
+                checkedOutTriple = true;
             }
-            if (!scratchA) return NO;
-            checkedOutTriple = true;
         }
 
         if (!EnsurePipelinesLocked(device, library, scratchFormat, destFormat, &pipes)) {
@@ -733,25 +821,24 @@ BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                 checkedOutCrop = true;
             }
         }
-        const LNRenderUniformKey uKey{vpW, vpH, radiusPt, pixelsPerPoint, blurPixelsPerPoint,
-                                      isDark, continuousCapsule};
-        uniforms = gUniformCache.get(uKey, BuildRenderUniformSet);
-        detailWeights = WeightsBufferLocked(device, uniforms.detailRadius, uniforms.detailSigma);
-        coarseWeights = WeightsBufferLocked(device, uniforms.coarseRadius, uniforms.coarseSigma);
-        if (checkedOutTriple) {
-            detailTex = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-            coarseTex = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-        }
-        if (!detailWeights || !coarseWeights || !detailTex || !coarseTex) {
-            if (checkedOutTriple || checkedOutCrop) {
-                for (auto &slot : *gTexturePool) {
-                    if ((checkedOutTriple && (slot.texture == scratchA || slot.texture == detailTex || slot.texture == coarseTex)) ||
-                        (checkedOutCrop && croppedSource && slot.texture == croppedSource)) {
-                        slot.inUse = false;
+        if (needsBlur) {
+            detailWeights = WeightsBufferLocked(device, uniforms.detailRadius, uniforms.detailSigma);
+            coarseWeights = WeightsBufferLocked(device, uniforms.coarseRadius, uniforms.coarseSigma);
+            if (checkedOutTriple) {
+                detailTex = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
+                coarseTex = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
+            }
+            if (!detailWeights || !coarseWeights || !detailTex || !coarseTex) {
+                if (checkedOutTriple || checkedOutCrop) {
+                    for (auto &slot : *gTexturePool) {
+                        if ((checkedOutTriple && (slot.texture == scratchA || slot.texture == detailTex || slot.texture == coarseTex)) ||
+                            (checkedOutCrop && croppedSource && slot.texture == croppedSource)) {
+                            slot.inUse = false;
+                        }
                     }
                 }
+                return NO;
             }
-            return NO;
         }
         if (checkedOutTriple) {
             ownedTripleId = ++gCmdScratchSeq;
@@ -789,11 +876,16 @@ BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         sourceTexture = croppedSource;
     }
 
-    // Preserve all four passes and their ordering; stop on encoder failure.
-    if (!EncodeBlurPass(commandBuffer, pipes.blurV, quadBuffer, sourceTexture, scratchA, detailWeights, uniforms.detailRadius) ||
-        !EncodeBlurPass(commandBuffer, pipes.blurH, quadBuffer, scratchA, detailTex, detailWeights, uniforms.detailRadius) ||
-        !EncodeBlurPass(commandBuffer, pipes.blurV, quadBuffer, detailTex, scratchA, coarseWeights, uniforms.coarseRadius) ||
-        !EncodeBlurPass(commandBuffer, pipes.blurH, quadBuffer, scratchA, coarseTex, coarseWeights, uniforms.coarseRadius)) return NO;
+    if (needsBlur) {
+        // Preserve all four passes and their ordering; stop on encoder failure.
+        if (!EncodeBlurPass(commandBuffer, pipes.blurV, quadBuffer, sourceTexture, scratchA, detailWeights, uniforms.detailRadius) ||
+            !EncodeBlurPass(commandBuffer, pipes.blurH, quadBuffer, scratchA, detailTex, detailWeights, uniforms.detailRadius) ||
+            !EncodeBlurPass(commandBuffer, pipes.blurV, quadBuffer, detailTex, scratchA, coarseWeights, uniforms.coarseRadius) ||
+            !EncodeBlurPass(commandBuffer, pipes.blurH, quadBuffer, scratchA, coarseTex, coarseWeights, uniforms.coarseRadius)) return NO;
+    } else {
+        detailTex = sourceTexture;
+        coarseTex = sourceTexture;
+    }
 
     // Pass 5: original TheseusShaders.metal glassRenderFragment into QuartzCore destination
     const LNTheseusGlassParams &params = uniforms.glass;

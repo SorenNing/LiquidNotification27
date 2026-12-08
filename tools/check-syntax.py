@@ -9,7 +9,9 @@ SDK = '/opt/theos/sdks/iPhoneOS16.5.sdk'
 
 
 def main():
-    files = sorted((P / 'src').glob('*.mm')) + sorted((P / 'backboard').glob('*.mm'))
+    files = (sorted((P / 'src').glob('*.mm')) +
+             sorted((P / 'backboard').glob('*.mm')) +
+             sorted((P / 'prefs').glob('*.mm')))
     with tempfile.TemporaryDirectory(prefix='ln-syntax-') as tmp:
         inc = Path(tmp) / 'LNTheseusMetallib.inc'
         inc.write_text('#include <stddef.h>\nstatic const size_t kLNTheseusMetallibSize=4;\nstatic const unsigned char kLNTheseusMetallibBytes[]={77,84,76,66};\n')
@@ -19,7 +21,7 @@ def main():
                     CC, '-target', f'{arch}-apple-ios16.5', '-isysroot', SDK,
                     '-fobjc-arc', '-fblocks', '-std=c++17', '-stdlib=libc++',
                     '-Wall', '-Wextra', '-Werror',
-                    '-I', str(P / 'src'), '-I', str(P / 'backboard'), '-I', tmp,
+                    '-I', str(P / 'src'), '-I', str(P / 'backboard'), '-I', str(P / 'prefs'), '-I', tmp,
                     '-fsyntax-only', str(f),
                 ]
                 subprocess.run(cmd, check=True)

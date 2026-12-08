@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "LNNotificationPrefs.h"
 
 // Call only while the renderer resource lock is held. Stores immutable uniforms,
 // NEVER captured pixels, textures, geometry samples or presentation timestamps.
@@ -42,12 +43,15 @@ static inline uint32_t LNFloatBits(float value) {
 struct LNRenderUniformKey {
     float width, height, radius, scale, blurScale;
     bool isDark, continuousCapsule;
+    LNNotificationPrefs prefs;
     bool operator==(const LNRenderUniformKey &o) const {
         return LNFloatBits(width) == LNFloatBits(o.width) &&
                LNFloatBits(height) == LNFloatBits(o.height) &&
                LNFloatBits(radius) == LNFloatBits(o.radius) &&
                LNFloatBits(scale) == LNFloatBits(o.scale) &&
                LNFloatBits(blurScale) == LNFloatBits(o.blurScale) &&
-               isDark == o.isDark && continuousCapsule == o.continuousCapsule;
+               isDark == o.isDark &&
+               continuousCapsule == o.continuousCapsule &&
+               memcmp(&prefs.blurStrength, &o.prefs.blurStrength, 14) == 0;
     }
 };

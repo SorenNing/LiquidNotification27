@@ -3,7 +3,7 @@
   "displayName": "Notification 27",
   "repository": "SorenNing/LiquidNotification27",
   "package": "com.ning.liquidnotification",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "deployment": "17.0",
   "glassBaseline": "LiquidFolder 0.1.14 d8eb40b",
   "notificationBaseline": "NotificationPlatterGlass 0.2.5 015f22d",

@@ -134,6 +134,24 @@ int main(void) {
     // 7. Swipe action button (74x74 @3x = 222x222)
     check_case("swipe_74x74", 222, 222, NULL, 222, 222, NULL,
                74, 74, 18, 3.0f, false, false, LNTheseusSurfaceLocal);
+    // 7b. 0.1.2 low-power scale=0.5 surfaces (@3x -> 1.5px/pt, @2x -> 1.0px/pt)
+    check_case("halfscale_banner_370x68", 555, 102, NULL, 555, 102, NULL,
+               370, 68, 24, 3.0f, false, false, LNTheseusSurfaceLocal);
+    check_case("halfscale_card_370x96", 555, 144, NULL, 555, 144, NULL,
+               370, 96, 24, 3.0f, true, false, LNTheseusSurfaceLocal);
+    check_case("halfscale_tall_390x420", 585, 630, NULL, 585, 630, NULL,
+               390, 420, 26, 3.0f, true, false, LNTheseusSurfaceLocal);
+    check_case("halfscale_orb_50x50", 75, 75, NULL, 75, 75, NULL,
+               50, 50, 25, 3.0f, true, true, LNTheseusSurfaceLocal);
+    check_case("halfscale_toggle_32x32", 48, 48, NULL, 48, 48, NULL,
+               32, 32, 16, 3.0f, false, true, LNTheseusSurfaceLocal);
+    check_case("halfscale_2x_toggle_32x32", 32, 32, NULL, 32, 32, NULL,
+               32, 32, 16, 2.0f, false, true, LNTheseusSurfaceLocal);
+    LNSurfaceRect activeHalfCard = {0, 0, 555, 99};
+    check_case("halfscale_pooled_card_576x128", 576, 128, &activeHalfCard, 576, 128, &activeHalfCard,
+               370, 66, 24, 3.0f, true, false, LNTheseusSurfaceLocal);
+    check_case("halfscale_edge_scroll_555x30", 555, 30, NULL, 555, 30, NULL,
+               370, 66, 24, 3.0f, true, false, LNTheseusSurfaceLocal);
     // 8. Full-screen portrait framebuffer MUST BE REJECTED even for tall cards
     check_case("reject_fullscreen_portrait", 1293, 2856, NULL, 1293, 2856, NULL,
                390, 420, 24, 3.0f, false, false, LNTheseusSurfaceNeedsRegion);

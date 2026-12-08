@@ -31,6 +31,7 @@ static IMP LNOriginalIgnoresScreenClip = NULL;
 static IMP LNOriginalMarginWidth = NULL;
 static IMP LNOriginalZoom = NULL;
 static IMP LNOriginalAllowsInPlace = NULL;
+static IMP LNOriginalReducesCaptureBitDepth = NULL;
 static IMP LNOriginalGroupName = NULL;
 static IMP LNOriginalGroupNamespace = NULL;
 static IMP LNOriginalUsesGlobalGroupNamespace = NULL;
@@ -61,6 +62,7 @@ static void LNSetIgnoresScreenClipHook(CALayer *layer, SEL cmd, BOOL ignores);
 static void LNSetMarginWidthHook(CALayer *layer, SEL cmd, double width);
 static void LNSetZoomHook(CALayer *layer, SEL cmd, double zoom);
 static void LNSetAllowsInPlaceHook(CALayer *layer, SEL cmd, BOOL allows);
+static void LNSetReducesCaptureBitDepthHook(CALayer *layer, SEL cmd, BOOL reduces);
 static void LNSetGroupNameHook(CALayer *layer, SEL cmd, NSString *name);
 static void LNSetGroupNamespaceHook(CALayer *layer, SEL cmd, NSString *ns);
 static void LNSetUsesGlobalGroupNamespaceHook(CALayer *layer, SEL cmd, BOOL usesGlobal);
@@ -131,6 +133,8 @@ static BOOL LNCheckMethodSignature(Method method, unsigned argCount) {
 @property(nonatomic) int token;
 @property(nonatomic) uint64_t packed;
 @property(nonatomic) uint8_t variant;
+@property(nonatomic) uint8_t appliedVariant;
+@property(nonatomic) BOOL appliedIsDark;
 @property(nonatomic) BOOL active;
 @property(nonatomic) BOOL needsConfigSync;
 @property(nonatomic) BOOL probe;
@@ -138,6 +142,7 @@ static BOOL LNCheckMethodSignature(Method method, unsigned argCount) {
 @property(nonatomic, weak) CALayer *backdrop;
 @property(nonatomic, copy) NSString *filterName;
 @property(nonatomic, copy) NSString *groupName;
+@property(nonatomic, copy) NSString *notifyKey;
 @property(nonatomic, strong) id cachedFilter;
 @end
 
@@ -227,15 +232,17 @@ static BOOL LNApplyBackdropFilter(LNGlassBinding *binding, NSString *name, BOOL 
     @try {
         if (binding.needsConfigSync) {
             LNSetIfChanged(layer, @"enabled", @YES);
-            LNSetIfChanged(layer, @"scale", @1);
-            // Match Folder 27 0.1.14 CABackdropLayer isolation properties:
-            // keep ignoresScreenClip = NO so QuartzCore hardware-clips offscreen
+            // 0.1.2 low-power backdrop capture: scale=0.5 (4x fewer shaded/captured pixels;
+            // CoreAnimation masksToBounds continuous corners & foreground text stay native @3x)
+            // + reducesCaptureBitDepth=@YES (32-bit BGRA8Unorm, halving memory bandwidth again).
+            LNSetIfChanged(layer, @"scale", @0.5);
+            // Keep ignoresScreenClip = NO so QuartzCore hardware-clips offscreen
             // screen edges instead of feeding (0,0,0) black pixels into inward refraction.
             LNSetIfChanged(layer, @"ignoresScreenClip", @NO);
             LNSetIfChanged(layer, @"marginWidth", @0);
             LNSetIfChanged(layer, @"zoom", @0);
             LNSetIfChanged(layer, @"allowsInPlaceFiltering", @NO);
-            LNSetIfChanged(layer, @"reducesCaptureBitDepth", @NO);
+            LNSetIfChanged(layer, @"reducesCaptureBitDepth", @YES);
             LNSetIfChanged(layer, @"zoomEnabled", @NO);
             LNSetIfChanged(layer, @"usesGlobalGroupNamespace", @NO);
             LNSetIfChanged(layer, @"layerUsesCoreImageFilters", @NO);
@@ -313,7 +320,7 @@ static void LNSetEnabledHook(CALayer *layer, SEL cmd, BOOL enabled) {
 static void LNSetScaleHook(CALayer *layer, SEL cmd, double scale) {
     LNGlassBinding *binding = LNAssociatedBinding(layer);
     if (binding.active && !binding.applying && binding.backdrop == layer) {
-        if (LNOriginalScale) ((void (*)(id, SEL, double))LNOriginalScale)(layer, cmd, 1.0);
+        if (LNOriginalScale) ((void (*)(id, SEL, double))LNOriginalScale)(layer, cmd, 0.5);
         return;
     }
     if (LNOriginalScale) ((void (*)(id, SEL, double))LNOriginalScale)(layer, cmd, scale);
@@ -355,6 +362,17 @@ static void LNSetAllowsInPlaceHook(CALayer *layer, SEL cmd, BOOL allows) {
         return;
     }
     if (LNOriginalAllowsInPlace) ((void (*)(id, SEL, BOOL))LNOriginalAllowsInPlace)(layer, cmd, allows);
+}
+
+static void LNSetReducesCaptureBitDepthHook(CALayer *layer, SEL cmd, BOOL reduces) {
+    LNGlassBinding *binding = LNAssociatedBinding(layer);
+    if (binding.active && !binding.applying && binding.backdrop == layer) {
+        if (LNOriginalReducesCaptureBitDepth)
+            ((void (*)(id, SEL, BOOL))LNOriginalReducesCaptureBitDepth)(layer, cmd, YES);
+        return;
+    }
+    if (LNOriginalReducesCaptureBitDepth)
+        ((void (*)(id, SEL, BOOL))LNOriginalReducesCaptureBitDepth)(layer, cmd, reduces);
 }
 
 static void LNSetGroupNameHook(CALayer *layer, SEL cmd, NSString *name) {
@@ -405,6 +423,7 @@ static void LNInstallBackdropLayerHooks(void) {
             {"setMarginWidth:", (IMP)LNSetMarginWidthHook, &LNOriginalMarginWidth},
             {"setZoom:", (IMP)LNSetZoomHook, &LNOriginalZoom},
             {"setAllowsInPlaceFiltering:", (IMP)LNSetAllowsInPlaceHook, &LNOriginalAllowsInPlace},
+            {"setReducesCaptureBitDepth:", (IMP)LNSetReducesCaptureBitDepthHook, &LNOriginalReducesCaptureBitDepth},
             {"setGroupName:", (IMP)LNSetGroupNameHook, &LNOriginalGroupName},
             {"setGroupNamespace:", (IMP)LNSetGroupNamespaceHook, &LNOriginalGroupNamespace},
             {"setUsesGlobalGroupNamespace:", (IMP)LNSetUsesGlobalGroupNamespaceHook, &LNOriginalUsesGlobalGroupNamespace},
@@ -494,11 +513,8 @@ static void LNEnsureBackboardObserver(void) {
 
 uint64_t LNBackboardReadyState(void) {
     LNEnsureBackboardObserver();
-    if (LNReadyToken >= 0) {
-        int changed = 0;
-        if (!LNReadyChecked || (notify_check(LNReadyToken, &changed) == NOTIFY_STATUS_OK && changed)) {
-            LNRefreshReadyStateFromNotify();
-        }
+    if (!LNReadyChecked && LNReadyToken >= 0) {
+        LNRefreshReadyStateFromNotify();
     }
     return LNReadyCachedValue;
 }
@@ -584,9 +600,15 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
         LNFrontPrefs = LNNotificationLoadPrefs();
         LNFrontPrefsLoaded = YES;
     }
-    self.layer.shadowOpacity = LNPrefsShadowOpacity(&LNFrontPrefs);
+    float opacity = LNPrefsShadowOpacity(&LNFrontPrefs);
+    self.layer.shadowOpacity = opacity;
     self.layer.shadowRadius = (CGFloat)LNPrefsShadowRadiusPt(&LNFrontPrefs);
     self.layer.shadowOffset = CGSizeMake(0.0, (CGFloat)LNPrefsShadowOffsetYPt(&LNFrontPrefs));
+    if (opacity <= 0.001f) {
+        self.layer.shadowPath = NULL;
+    } else {
+        _lastShadowBounds = CGRectNull;
+    }
 }
 
 - (void)ln_reloadPrefs {
@@ -692,6 +714,7 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
         binding.hasSlot = NO;
         binding.token = -1;
         binding.groupName = nil;
+        binding.notifyKey = nil;
         LNReleaseSlotDeferred(slot, token);
     }
 }
@@ -715,63 +738,86 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     if (!(radius > 0.0 && isfinite(radius))) radius = MIN(w, h) * 0.24;
     if (radius > halfShort) radius = halfShort;
 
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (!CGRectEqualToRect(_backdropView.frame, bounds)) {
-        _backdropView.frame = bounds;
-    }
-    if (fabs(_backdropView.layer.cornerRadius - radius) > 0.001) {
-        _backdropView.layer.cornerRadius = radius;
-    }
-    if (!CGRectEqualToRect(_lastShadowBounds, bounds) || fabs(_lastShadowRadius - radius) > 0.01) {
-        _lastShadowBounds = bounds;
-        _lastShadowRadius = radius;
-        self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
-    }
-    [CATransaction commit];
+    CGFloat screenScale = self.traitCollection.displayScale;
+    if (screenScale < 1.0) screenScale = self.window.screen.scale;
+    if (screenScale < 1.0) screenScale = 3.0;
+    BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    BOOL isCapsule = self.continuousCapsule || (radius >= halfShort - 0.5);
+    BOOL probe = (readyState == LN_NOTIF_READY_PROBE_FALLBACK);
+
+    uint64_t packed = LNNotificationPackGeometryState((float)w, (float)h, (float)radius,
+                                                      (float)screenScale, isDark ? true : false,
+                                                      isCapsule ? true : false);
+    if (packed == 0ULL) return;
+
+    BOOL frameDirty = !CGRectEqualToRect(_backdropView.frame, bounds);
+    BOOL radiusDirty = fabs(_backdropView.layer.cornerRadius - radius) > 0.001;
+    BOOL wantShadow = self.layer.shadowOpacity > 0.001f;
+    BOOL shadowDirty = wantShadow &&
+        (!CGRectEqualToRect(_lastShadowBounds, bounds) || fabs(_lastShadowRadius - radius) > 0.01);
 
     LNGlassBinding *binding = self.binding;
+    // Zero-allocation steady-state fast path: when geometry, theme, variant, and
+    // layer state are all unchanged, skip CATransaction, NSString, and filter checks.
+    if (binding.active && !binding.needsConfigSync && binding.hasSlot &&
+        !frameDirty && !radiusDirty && !shadowDirty &&
+        packed == binding.packed &&
+        binding.appliedIsDark == isDark &&
+        binding.appliedVariant == binding.variant &&
+        binding.probe == probe) {
+        return;
+    }
+
+    if (frameDirty || radiusDirty || shadowDirty) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (frameDirty) _backdropView.frame = bounds;
+        if (radiusDirty) _backdropView.layer.cornerRadius = radius;
+        if (shadowDirty) {
+            _lastShadowBounds = bounds;
+            _lastShadowRadius = radius;
+            self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:bounds cornerRadius:radius].CGPath;
+        }
+        [CATransaction commit];
+    }
+
     if (!binding.hasSlot) {
         int acquired = LNNotificationAcquireSlot(LNUsedSlots, LN_NOTIF_MAX_SLOTS);
         if (acquired < 0) return;
         binding.slot = (uint32_t)acquired;
         binding.hasSlot = YES;
         binding.groupName = [NSString stringWithFormat:@"com.ning.liquidnotification.slot.%u", binding.slot];
-        char keyBuf[128];
-        snprintf(keyBuf, sizeof(keyBuf), LN_NOTIF_STATE_SLOT_PREFIX "%u", binding.slot);
+        binding.notifyKey = [NSString stringWithFormat:@LN_NOTIF_STATE_SLOT_PREFIX "%u", binding.slot];
+        binding.filterName = nil;
         int token = -1;
-        if (notify_register_check(keyBuf, &token) == NOTIFY_STATUS_OK) {
+        if (notify_register_check(binding.notifyKey.UTF8String, &token) == NOTIFY_STATUS_OK) {
             binding.token = token;
         }
         binding.needsConfigSync = YES;
     }
-
-    CGFloat screenScale = self.traitCollection.displayScale;
-    if (screenScale < 1.0) screenScale = self.window.screen.scale;
-    if (screenScale < 1.0) screenScale = 3.0;
-    bool isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
-    bool isCapsule = self.continuousCapsule || (radius >= halfShort - 0.5);
-
-    uint64_t packed = LNNotificationPackGeometryState((float)w, (float)h, (float)radius,
-                                                      (float)screenScale, isDark, isCapsule);
-    if (packed == 0ULL) return;
 
     BOOL geometryChanged = (packed != binding.packed);
     if (geometryChanged) {
         binding.packed = packed;
         if (binding.token >= 0) {
             notify_set_state(binding.token, packed);
-            char keyBuf[128];
-            snprintf(keyBuf, sizeof(keyBuf), LN_NOTIF_STATE_SLOT_PREFIX "%u", binding.slot);
-            notify_post(keyBuf);
+            if (binding.notifyKey) notify_post(binding.notifyKey.UTF8String);
         }
-        binding.variant ^= 1u;
+        // Never flip binding.variant on geometry resize: QuartzCore is already
+        // re-rendering the resizing layer, and keeping the same CAFilter atom
+        // avoids destroying/rebuilding the filter pipeline on every frame.
+        // Variant flips happen only in ln_reloadPrefs (user slider change).
     }
 
-    NSString *filterName = [NSString stringWithFormat:@LN_NOTIF_FILTER_PREFIX "%u.%s.v%u",
-                            binding.slot, isDark ? "dark" : "light", (unsigned)binding.variant];
-    BOOL probe = (readyState == LN_NOTIF_READY_PROBE_FALLBACK);
-    LNApplyBackdropFilter(binding, filterName, probe);
+    NSString *filterName = binding.filterName;
+    if (!filterName || binding.appliedIsDark != isDark || binding.appliedVariant != binding.variant) {
+        filterName = [NSString stringWithFormat:@LN_NOTIF_FILTER_PREFIX "%u.%s.v%u",
+                      binding.slot, isDark ? "dark" : "light", (unsigned)binding.variant];
+    }
+    if (LNApplyBackdropFilter(binding, filterName, probe)) {
+        binding.appliedIsDark = isDark;
+        binding.appliedVariant = binding.variant;
+    }
 }
 
 @end

@@ -89,10 +89,9 @@ static LNNotificationPrefs LNBuildCurrentPrefsSnapshot(void) {
 }
 
 static void LNPostPrefsChangedNotification(void) {
+    // notify_post delivers on the same Darwin notifyd channel observed by both
+    // SpringBoard (CFNotificationCenterGetDarwinNotifyCenter) and backboardd (notify_check).
     notify_post(LN_NOTIF_PREFS_CHANGED_NOTIFY);
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                         CFSTR(LN_NOTIF_PREFS_CHANGED_NOTIFY),
-                                         NULL, NULL, true);
 }
 
 @implementation LNPrefsController

@@ -29,6 +29,7 @@ typedef NS_ENUM(NSUInteger, LNActionKind) {
 
 static const void *LNActionGlassKey = &LNActionGlassKey;
 static const void *LNActionMaterialOwnerKey = &LNActionMaterialOwnerKey;
+static const void *LNActionBackdropOrigEnabledKey = &LNActionBackdropOrigEnabledKey;
 static NSHashTable<LNActionGlassState *> *LNOwnedActionStates = nil;
 static NSHashTable<LNGlassPlatterView *> *LNOwnedActionOverlays = nil;
 
@@ -46,6 +47,8 @@ static UIView *LNActionQuickBackground(UIView *control);
 static CGFloat LNActionReadRadius(UIView *view, const char *name);
 static LNActionKind LNActionKindForControl(UIView *control);
 static UIView *LNActionBackground(UIView *control, LNActionKind kind);
+static void LNActionSetBackdropLayerPaused(CALayer *layer, BOOL paused, unsigned depth);
+static void LNActionSetBackdropPaused(UIView *material, BOOL paused);
 static void LNActionDetach(LNActionGlassState *state);
 static BOOL LNUpdateActionGlassFast(UIView *control, LNActionGlassState *state);
 static void LNUpdateActionGlass(UIView *control);
@@ -189,6 +192,43 @@ static UIView *LNActionBackground(UIView *control, LNActionKind kind) {
     return material;
 }
 
+static void LNActionSetBackdropLayerPaused(CALayer *layer, BOOL paused, unsigned depth) {
+    if (!layer || depth > 4) return;
+    static Class backdropCls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ backdropCls = NSClassFromString(@"CABackdropLayer"); });
+    if (backdropCls && [layer isKindOfClass:backdropCls]) {
+        @try {
+            if (paused) {
+                if (!objc_getAssociatedObject(layer, LNActionBackdropOrigEnabledKey)) {
+                    id cur = [layer valueForKey:@"enabled"];
+                    NSNumber *saved = [cur isKindOfClass:NSNumber.class] ? cur : @YES;
+                    objc_setAssociatedObject(layer, LNActionBackdropOrigEnabledKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                id now = [layer valueForKey:@"enabled"];
+                if (![now isKindOfClass:NSNumber.class] || [now boolValue]) {
+                    [layer setValue:@NO forKey:@"enabled"];
+                }
+            } else {
+                NSNumber *saved = objc_getAssociatedObject(layer, LNActionBackdropOrigEnabledKey);
+                if (saved) {
+                    [layer setValue:saved forKey:@"enabled"];
+                    objc_setAssociatedObject(layer, LNActionBackdropOrigEnabledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
+        } @catch (__unused NSException *exception) {}
+    }
+    NSArray<CALayer *> *sublayers = layer.sublayers;
+    for (CALayer *child in sublayers) {
+        LNActionSetBackdropLayerPaused(child, paused, depth + 1);
+    }
+}
+
+static void LNActionSetBackdropPaused(UIView *material, BOOL paused) {
+    if (!material) return;
+    LNActionSetBackdropLayerPaused(material.layer, paused, 0);
+}
+
 static void LNActionDetach(LNActionGlassState *state) {
     state.fastPathValid = NO;
     state.kind = LNActionNone;
@@ -197,6 +237,7 @@ static void LNActionDetach(LNActionGlassState *state) {
     CALayer *layer = material.layer;
     // Never overwrite another module's replacement mask.
     if (state.transparentMask && layer.mask == state.transparentMask) layer.mask = state.originalMask;
+    LNActionSetBackdropPaused(material, NO);
     if (objc_getAssociatedObject(material, LNActionMaterialOwnerKey) == state)
         objc_setAssociatedObject(material, LNActionMaterialOwnerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [LNOwnedActionStates removeObject:state];
@@ -343,6 +384,9 @@ static void LNUpdateActionGlass(UIView *control) {
         if (glass.superview == parent && material.layer.mask != state.transparentMask) {
             state.originalMask = material.layer.mask;
             material.layer.mask = state.transparentMask;
+        }
+        if (glass.superview == parent && material.layer.mask == state.transparentMask) {
+            LNActionSetBackdropPaused(material, YES);
         }
         [glass ln_refreshGeometry];
         if (glass.superview == parent &&

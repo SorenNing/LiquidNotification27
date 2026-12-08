@@ -40,19 +40,9 @@ struct CachedWeights {
 
 struct RenderUniformSet {
     LNTheseusGlassParams glass;
-    int32_t detailRadius, coarseRadius;
-    float detailSigma, coarseSigma;
+    int32_t blurRadius;
+    float blurSigma;
 };
-
-static RenderUniformSet BuildRenderUniformSet(const LNRenderUniformKey &key) {
-    RenderUniformSet value{};
-    LNTheseusComputeBlurSpecWithPrefs(key.blurScale, &key.prefs, &value.detailRadius, &value.detailSigma,
-                                      &value.coarseRadius, &value.coarseSigma);
-    bool hasBlur = (value.detailRadius > 0);
-    LNTheseusBuildClearParamsWithPrefs(key.width, key.height, key.radius, key.scale,
-                                       key.isDark, key.continuousCapsule, hasBlur, &key.prefs, &value.glass);
-    return value;
-}
 
 struct ActiveCmdScratch {
     uintptr_t cmdKey;
@@ -61,20 +51,10 @@ struct ActiveCmdScratch {
     NSUInteger height;
     MTLPixelFormat format;
     id<MTLTexture> scratchA;
-    id<MTLTexture> detailTex;
-    id<MTLTexture> coarseTex;
+    id<MTLTexture> blurTex;
 };
 
-struct ActiveCmdCrop {
-    uintptr_t cmdKey;
-    uint64_t entryId;
-    NSUInteger width;
-    NSUInteger height;
-    MTLPixelFormat format;
-    id<MTLTexture> texture;
-};
-
-static LNExactCache<LNRenderUniformKey, RenderUniformSet, 16> gUniformCache;
+static LNExactCache<LNRenderUniformKey, RenderUniformSet, 32> gUniformCache;
 static PipelineSet gLastPipelines{};
 static id<MTLLibrary> gPipelineLibrary = nil;
 static MTLPixelFormat gLastScratchFormat = MTLPixelFormatInvalid;
@@ -90,7 +70,6 @@ static NSMutableDictionary<NSNumber *, NSArray *> *gPipelinesByFormat = nil;
 static std::vector<PooledTexture> *gTexturePool = nullptr;
 static std::vector<CachedWeights> *gWeightsCache = nullptr;
 static std::vector<ActiveCmdScratch> *gActiveCmdScratch = nullptr;
-static std::vector<ActiveCmdCrop> *gActiveCmdCrop = nullptr;
 static uint64_t gPoolFrameSeq = 0;
 static uint64_t gCmdScratchSeq = 0;
 
@@ -98,8 +77,24 @@ static constexpr float kTintSpectrum = 0.5f;
 static constexpr float kBlurSoftnessPt = 0.33f;
 static constexpr float kClearDetailShare = 0.5f;
 static constexpr float kClearCoarseShare = 1.0f;
-static constexpr size_t kMaxPooledTextures = 48;
+static constexpr size_t kMaxPooledTextures = 24;
 static constexpr size_t kMaxActiveCmdEntries = 32;
+
+static inline NSUInteger AlignBucket64(NSUInteger value) {
+    if (value <= 64u) return 64u;
+    return (value + 63u) & ~((NSUInteger)63u);
+}
+
+static RenderUniformSet BuildRenderUniformSet(const LNRenderUniformKey &key) {
+    RenderUniformSet value{};
+    LNTheseusComputeBlurSpecWithPrefs(key.blurScale, &key.prefs,
+                                      nullptr, nullptr,
+                                      &value.blurRadius, &value.blurSigma);
+    bool hasBlur = (value.blurRadius > 0);
+    LNTheseusBuildClearParamsWithPrefs(key.width, key.height, key.radius, key.scale,
+                                       key.isDark, key.continuousCapsule, hasBlur, &key.prefs, &value.glass);
+    return value;
+}
 
 static void ResetDeviceCacheLocked(id<MTLDevice> device) {
     if (gDevice == device) return;
@@ -120,8 +115,6 @@ static void ResetDeviceCacheLocked(id<MTLDevice> device) {
     gWeightsCache->clear();
     if (!gActiveCmdScratch) gActiveCmdScratch = new std::vector<ActiveCmdScratch>();
     gActiveCmdScratch->clear();
-    if (!gActiveCmdCrop) gActiveCmdCrop = new std::vector<ActiveCmdCrop>();
-    gActiveCmdCrop->clear();
 }
 
 static id<MTLLibrary> EnsureLibraryLocked(id<MTLDevice> device, id<MTLLibrary> explicitLibrary) {
@@ -164,7 +157,11 @@ static id<MTLTexture> EnsureClearTextureLocked(id<MTLDevice> device) {
                                                                                    height:1
                                                                                 mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead;
+#if TARGET_OS_OSX
+    desc.storageMode = device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
     desc.storageMode = MTLStorageModeShared;
+#endif
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     if (tex) {
         uint32_t zero = 0;
@@ -226,13 +223,11 @@ static bool EnsurePipelinesLocked(id<MTLDevice> device,
         d.fragmentFunction = frag;
         MTLRenderPipelineColorAttachmentDescriptor *att = d.colorAttachments[0];
         att.pixelFormat = fmt;
-        att.blendingEnabled = YES;
-        att.rgbBlendOperation = MTLBlendOperationAdd;
-        att.alphaBlendOperation = MTLBlendOperationAdd;
-        att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-        att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        // CABackdropLayer writes into an opaque destination surface. Disabling
+        // blending halves destination memory traffic (no read-modify-write) and
+        // prevents uninitialized MTLLoadActionDontCare tile memory from bleeding
+        // dark arcs into rounded corners (Folder 27 0.1.15 invariant).
+        att.blendingEnabled = NO;
         NSError *err = nil;
         id<MTLRenderPipelineState> ps = [device newRenderPipelineStateWithDescriptor:d error:&err];
         if (!ps) return nil;
@@ -271,20 +266,31 @@ static id<MTLBuffer> WeightsBufferLocked(id<MTLDevice> device, int32_t radius, f
     return buf;
 }
 
-static id<MTLTexture> CheckoutScratchLocked(id<MTLDevice> device,
-                                            NSUInteger width,
-                                            NSUInteger height,
-                                            MTLPixelFormat format) {
+static id<MTLTexture> CheckoutBucketedScratchLocked(id<MTLDevice> device,
+                                                    NSUInteger reqW,
+                                                    NSUInteger reqH,
+                                                    MTLPixelFormat format) {
     if (!gTexturePool) gTexturePool = new std::vector<PooledTexture>();
     uint64_t seq = ++gPoolFrameSeq;
+    // Pick the smallest idle pooled texture that fits (reqW, reqH) within a 256px headroom
+    // so multi-height notification cards reuse warm VRAM with zero per-frame allocations.
+    PooledTexture *best = nullptr;
+    uint64_t bestArea = UINT64_MAX;
     for (auto &slot : *gTexturePool) {
-        if (!slot.inUse && slot.width == width && slot.height == height && slot.format == format) {
-            slot.inUse = true;
-            slot.lastUsedFrame = seq;
-            return slot.texture;
+        if (slot.inUse || slot.format != format) continue;
+        if (slot.width < reqW || slot.height < reqH) continue;
+        if (slot.width > reqW + 256u || slot.height > reqH + 256u) continue;
+        uint64_t area = (uint64_t)slot.width * (uint64_t)slot.height;
+        if (area < bestArea) {
+            best = &slot;
+            bestArea = area;
         }
     }
-    // Only evict the least-recently-used idle texture once pool hits capacity so multi-size docks stay warm.
+    if (best) {
+        best->inUse = true;
+        best->lastUsedFrame = seq;
+        return best->texture;
+    }
     if (gTexturePool->size() >= kMaxPooledTextures) {
         auto oldest = gTexturePool->end();
         for (auto it = gTexturePool->begin(); it != gTexturePool->end(); ++it) {
@@ -296,119 +302,63 @@ static id<MTLTexture> CheckoutScratchLocked(id<MTLDevice> device,
             gTexturePool->erase(oldest);
         }
     }
+    NSUInteger bucketW = AlignBucket64(reqW);
+    NSUInteger bucketH = AlignBucket64(reqH);
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                                                    width:width
-                                                                                   height:height
+                                                                                    width:bucketW
+                                                                                   height:bucketH
                                                                                 mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     desc.storageMode = MTLStorageModePrivate;
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     if (!tex) return nil;
     if (gTexturePool->size() < kMaxPooledTextures) {
-        gTexturePool->push_back({tex, width, height, format, true, seq});
+        gTexturePool->push_back({tex, bucketW, bucketH, format, true, seq});
     }
     return tex;
 }
 
-static void CheckinScratchTriple(id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2) {
-    ScopedUnfairLock guard(&gRenderLock);
+static void CheckinScratchPairLocked(id<MTLTexture> t0, id<MTLTexture> t1) {
     if (!gTexturePool) return;
     for (auto &slot : *gTexturePool) {
-        if (slot.texture == t0 || slot.texture == t1 || slot.texture == t2) {
+        if (slot.texture == t0 || slot.texture == t1) {
             slot.inUse = false;
         }
     }
 }
 
-static bool EncodeBlurPass(id<MTLCommandBuffer> commandBuffer,
-                           id<MTLRenderPipelineState> pipeline,
-                           id<MTLBuffer> quadBuffer,
-                           id<MTLTexture> srcTex,
-                           id<MTLTexture> dstTex,
-                           id<MTLBuffer> weightsBuffer,
-                           int32_t radius) {
+static void ReleaseActiveCmdScratch(uint64_t pairId, id<MTLTexture> t0, id<MTLTexture> t1) {
+    ScopedUnfairLock guard(&gRenderLock);
+    if (pairId && gActiveCmdScratch) {
+        for (auto it = gActiveCmdScratch->begin(); it != gActiveCmdScratch->end(); ++it) {
+            if (it->entryId == pairId) {
+                gActiveCmdScratch->erase(it);
+                break;
+            }
+        }
+    }
+    if (t0 || t1) CheckinScratchPairLocked(t0, t1);
+}
+
+static bool EncodeSubrectBlurPass(id<MTLCommandBuffer> commandBuffer,
+                                  id<MTLRenderPipelineState> pipeline,
+                                  id<MTLTexture> srcTex,
+                                  id<MTLTexture> dstTex,
+                                  NSUInteger dstVpW,
+                                  NSUInteger dstVpH,
+                                  float u0, float v0, float u1, float v1,
+                                  simd_float4 uvBounds,
+                                  simd_float2 texelSize,
+                                  id<MTLBuffer> weightsBuffer,
+                                  int32_t radius) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = dstTex;
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [commandBuffer renderCommandEncoderWithDescriptor:pass];
     if (!enc) return false;
-    LNTheseusBlurParams blurParams;
-    // Step in destination texel coordinates so half-res pass 1 bilinearly averages 2x2 source blocks in one pass.
-    blurParams.texelSize = simd_make_float2(1.0f / (float)dstTex.width, 1.0f / (float)dstTex.height);
-    blurParams.blurRadius = radius;
-    blurParams.encodedAverage = 1;
-    [enc setRenderPipelineState:pipeline];
-    [enc setVertexBuffer:quadBuffer offset:0 atIndex:0];
-    [enc setFragmentTexture:srcTex atIndex:0];
-    [enc setFragmentBytes:&blurParams length:sizeof(blurParams) atIndex:0];
-    [enc setFragmentBuffer:weightsBuffer offset:0 atIndex:1];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-    [enc endEncoding];
-    return true;
-}
-
-static void ReleaseActiveCmdResources(uint64_t tripleId, id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2,
-                                      uint64_t cropId, id<MTLTexture> cropTex) {
-    {
-        ScopedUnfairLock guard(&gRenderLock);
-        if (tripleId && gActiveCmdScratch) {
-            for (auto it = gActiveCmdScratch->begin(); it != gActiveCmdScratch->end(); ++it) {
-                if (it->entryId == tripleId) {
-                    gActiveCmdScratch->erase(it);
-                    break;
-                }
-            }
-        }
-        if (cropId && gActiveCmdCrop) {
-            for (auto it = gActiveCmdCrop->begin(); it != gActiveCmdCrop->end(); ++it) {
-                if (it->entryId == cropId) {
-                    gActiveCmdCrop->erase(it);
-                    break;
-                }
-            }
-        }
-        if (cropTex && gTexturePool) {
-            for (auto &slot : *gTexturePool) {
-                if (slot.texture == cropTex) {
-                    slot.inUse = false;
-                    break;
-                }
-            }
-        }
-    }
-    if (t0 || t1 || t2) {
-        CheckinScratchTriple(t0, t1, t2);
-    }
-}
-
-// 1-tap sub-rectangle crop from sourceTexture strictly inside QuartzCore's
-// active source surface bounds (cropX, cropY, cropW, cropH) so unused pooled
-// backing padding is never sampled. Uses blurH with blurRadius=0 so it works
-// across pixel formats and NEVER reads destinationTexture.
-static bool EncodeCropPass(id<MTLCommandBuffer> commandBuffer,
-                           id<MTLRenderPipelineState> pipeline,
-                           id<MTLTexture> srcTex,
-                           id<MTLTexture> dstTex,
-                           NSUInteger srcW,
-                           NSUInteger srcH,
-                           NSUInteger cropX,
-                           NSUInteger cropY,
-                           NSUInteger cropW,
-                           NSUInteger cropH) {
-    if (!srcTex || !dstTex || !srcW || !srcH || !cropW || !cropH ||
-        cropX > srcW || cropW > srcW - cropX ||
-        cropY > srcH || cropH > srcH - cropY) return false;
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = dstTex;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [commandBuffer renderCommandEncoderWithDescriptor:pass];
-    if (!enc) return false;
-    float u0 = (float)cropX / (float)srcW;
-    float u1 = (float)(cropX + cropW) / (float)srcW;
-    float v0 = (float)cropY / (float)srcH;
-    float v1 = (float)(cropY + cropH) / (float)srcH;
+    MTLViewport vp = { 0.0, 0.0, (double)dstVpW, (double)dstVpH, 0.0, 1.0 };
+    [enc setViewport:vp];
     const LNTheseusQuadVertex verts[4] = {
         { { -1.0f, -1.0f }, { u0, v1 } },
         { {  1.0f, -1.0f }, { u1, v1 } },
@@ -416,15 +366,15 @@ static bool EncodeCropPass(id<MTLCommandBuffer> commandBuffer,
         { {  1.0f,  1.0f }, { u1, v0 } },
     };
     LNTheseusBlurParams blurParams;
-    blurParams.texelSize = simd_make_float2(0.0f, 0.0f);
-    blurParams.blurRadius = 0;
+    blurParams.texelSize = texelSize;
+    blurParams.blurRadius = radius;
     blurParams.encodedAverage = 1;
-    float unitWeight = 1.0f;
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
     [enc setFragmentTexture:srcTex atIndex:0];
     [enc setFragmentBytes:&blurParams length:sizeof(blurParams) atIndex:0];
-    [enc setFragmentBytes:&unitWeight length:sizeof(unitWeight) atIndex:1];
+    [enc setFragmentBuffer:weightsBuffer offset:0 atIndex:1];
+    [enc setFragmentBytes:&uvBounds length:sizeof(uvBounds) atIndex:2];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
     return true;
@@ -440,14 +390,16 @@ void LNTheseusComputeBlurSpecWithPrefs(float pixelsPerPoint,
                                        float *outCoarseSigmaPx) {
     LNNotificationPrefs active = prefs ? *prefs : LNNotificationDefaultPrefs();
     float baseSigmaPt = LNPrefsBlurSigmaPt(&active);
-    if (baseSigmaPt <= 0.001f) {
+    float opacityCenter = LNPrefsBlurOpacityCenter(&active);
+    float opacityEdge = LNPrefsBlurOpacityEdge(&active);
+    if (baseSigmaPt <= 0.001f || (opacityCenter <= 0.001f && opacityEdge <= 0.001f)) {
         if (outDetailRadius) *outDetailRadius = 0;
         if (outDetailSigmaPx) *outDetailSigmaPx = 0.01f;
         if (outCoarseRadius) *outCoarseRadius = 0;
         if (outCoarseSigmaPx) *outCoarseSigmaPx = 0.01f;
         return;
     }
-    float scale = fminf(fmaxf(pixelsPerPoint, 0.5f), 4.0f);
+    float scale = fminf(fmaxf(pixelsPerPoint, 0.25f), 4.0f);
     float fullSigmaPt = baseSigmaPt * fminf(fmaxf(kTintSpectrum * 2.0f, 0.0f), 1.0f);
     float detailSigmaPt = hypotf(fullSigmaPt * kClearDetailShare, kBlurSoftnessPt);
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
@@ -455,16 +407,17 @@ void LNTheseusComputeBlurSpecWithPrefs(float pixelsPerPoint,
     float detailSigmaPx = detailSigmaPt * scale;
     int32_t detailRadius = (int32_t)ceilf(detailSigmaPx * 3.0f);
     if (detailRadius < 1) detailRadius = 1;
-    if (detailRadius > 32) detailRadius = 32;
+    if (detailRadius > 24) detailRadius = 24;
     float detailEffectiveSigma = fminf(detailSigmaPx, (float)detailRadius * 0.5f);
     if (detailEffectiveSigma < 0.01f) detailEffectiveSigma = 0.01f;
 
-    float extraSigmaPt = sqrtf(fmaxf(coarseSigmaPt * coarseSigmaPt - detailSigmaPt * detailSigmaPt, 0.0f));
-    float extraSigmaPx = extraSigmaPt * scale;
-    int32_t coarseRadius = (int32_t)ceilf(extraSigmaPx * 3.0f);
+    // Single 2-pass (1V + 1H) Gaussian directly targeting coarseSigmaPt (replaces 4-pass chain).
+    float coarseSigmaPx = coarseSigmaPt * scale;
+    int32_t coarseRadius = (int32_t)ceilf(coarseSigmaPx * 3.0f);
     if (coarseRadius < 1) coarseRadius = 1;
-    if (coarseRadius > 32) coarseRadius = 32;
-    float coarseEffectiveSigma = fmaxf(extraSigmaPx, 0.01f);
+    if (coarseRadius > 24) coarseRadius = 24;
+    float coarseEffectiveSigma = fminf(coarseSigmaPx, (float)coarseRadius * 0.5f);
+    if (coarseEffectiveSigma < 0.01f) coarseEffectiveSigma = 0.01f;
 
     if (outDetailRadius) *outDetailRadius = detailRadius;
     if (outDetailSigmaPx) *outDetailSigmaPx = detailEffectiveSigma;
@@ -517,8 +470,11 @@ void LNTheseusBuildClearParamsWithPrefs(float widthPx,
     float shortSidePt = fminf(wPx, hPx) / scale;
     float clampedRadiusPt = fminf(fmaxf(radiusPt, 0.01f), shortSidePt * 0.5f);
     float baseSigmaPt = LNPrefsBlurSigmaPt(&active);
+    float opacityCenter = LNPrefsBlurOpacityCenter(&active);
+    float opacityEdge = LNPrefsBlurOpacityEdge(&active);
+    bool hasBlur = hasCoarseBlur && (baseSigmaPt > 0.001f) && (opacityCenter > 0.001f || opacityEdge > 0.001f);
+    bool uniformFullBlur = hasBlur && (opacityCenter >= 0.999f && opacityEdge >= 0.999f);
     float fullSigmaPt = baseSigmaPt * fminf(fmaxf(kTintSpectrum * 2.0f, 0.0f), 1.0f);
-    float detailSigmaPt = hypotf(fullSigmaPt * kClearDetailShare, kBlurSoftnessPt);
     float coarseSigmaPt = hypotf(fullSigmaPt * kClearCoarseShare, kBlurSoftnessPt);
     float dropShadowSigmaPt = 0.699f * fminf(fmaxf(4.0f + (shortSidePt - 64.0f) * 5.0f / 24.0f, 4.0f), 24.0f);
 
@@ -584,7 +540,7 @@ void LNTheseusBuildClearParamsWithPrefs(float widthPx,
     outParams->chainSplit = simd_make_float4(chromaticSplitPt * scale,
                                              fmaxf(edgeWidthPt * 0.9f, 3.0f) * scale,
                                              3.0f * scale,
-                                             (baseSigmaPt > 0.001f) ? 2.0f : 1.0f);
+                                             hasBlur ? 2.0f : 1.0f);
     outParams->chainInner = simd_make_float4(innerAmountPt * scale, innerHeightPt * scale, 0.0f, 0.0f);
     outParams->tintModel = isDark
         ? simd_make_float4(0.0f, 0.0f, 0.103f, 0.146f)
@@ -598,14 +554,16 @@ void LNTheseusBuildClearParamsWithPrefs(float widthPx,
                                                  isDark ? 0.0f : 1.0f);
     outParams->glassScale = simd_make_float4(scale, 0.0f, 0.0f, 0.0f);
     outParams->glassBlur = simd_make_float4(0.0f, 0.0f, isDark ? 1.0f : 0.0f,
-                                            (hasCoarseBlur && baseSigmaPt > 0.001f) ? 1.0f : 0.0f);
-    outParams->glassBlurOpacity = simd_make_float4(LNPrefsBlurOpacityCenter(&active),
-                                                   LNPrefsBlurOpacityEdge(&active),
-                                                   LNPrefsBlurOpacityEdge(&active),
+                                            (hasBlur && !uniformFullBlur) ? 1.0f : 0.0f);
+    outParams->glassBlurOpacity = simd_make_float4(opacityCenter,
+                                                   opacityEdge,
+                                                   opacityEdge,
                                                    (shortSidePt * 0.5f) * scale);
+    // Single-stage blur spans [kBlurSoftnessPt, coarseSigmaPt] so interior hits 1.0 (1 texture fetch)
+    // while rim edges smoothly blend sharp refraction with the 2-pass blur.
     outParams->glassBlurSigma = simd_make_float4(fullSigmaPt * scale,
                                                  kBlurSoftnessPt * scale,
-                                                 detailSigmaPt * scale,
+                                                 kBlurSoftnessPt * scale,
                                                  coarseSigmaPt * scale);
     outParams->glassFace = simd_make_float4(LNPrefsFaceBlackLift(&active),
                                             LNPrefsFaceWhiteGain(&active),
@@ -621,6 +579,11 @@ void LNTheseusBuildClearParamsWithPrefs(float widthPx,
     outParams->glassTintBlue = simd_make_float4(0.0f, 0.0f, 0.3125f, -0.25f);
     outParams->bodyCurveInfo = simd_make_float4(0.0f, 0.0f, 1.0f, 0.0f);
     outParams->lens26Items = simd_make_float4(11.2f * scale, 0.0f, 0.0f, 0.0f);
+    // Default identity sub-rect UVs (overridden per-frame in RenderToDestinationWithPrefs).
+    outParams->flexBigRed = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
+    outParams->flexBigGreen = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
+    outParams->lens26Red0 = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
+    outParams->lens26Green0 = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
     // Live shader lighting controls (unused by Theseus while flexGlow.x == 0).
     outParams->flexBigBlue = simd_make_float4(LNPrefsEdgeDarkGain(&active),
                                               LNPrefsEdgeGlowGain(&active),
@@ -689,24 +652,22 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
     if (commandBuffer.status != MTLCommandBufferStatusNotEnqueued &&
         commandBuffer.status != MTLCommandBufferStatusEnqueued) return NO;
 
-    NSUInteger srcW = sourceTexture.width;
-    NSUInteger srcH = sourceTexture.height;
-    NSUInteger dstW = destinationTexture.width;
-    NSUInteger dstH = destinationTexture.height;
+    const NSUInteger origSrcW = sourceTexture.width;
+    const NSUInteger origSrcH = sourceTexture.height;
+    const NSUInteger dstW = destinationTexture.width;
+    const NSUInteger dstH = destinationTexture.height;
     LNTheseusSurfaceMapping mapping{};
-    if (LNTheseusResolveSurfaceRects(srcW, srcH, sourceRect, dstW, dstH, destinationRect,
+    if (LNTheseusResolveSurfaceRects(origSrcW, origSrcH, sourceRect, dstW, dstH, destinationRect,
                                      geometry, &mapping) != LNTheseusSurfaceLocal) return NO;
 
-    float vpW = mapping.widthPx, vpH = mapping.heightPx;
-    float pixelsPerPoint = mapping.pixelsPerPoint;
-    float shortSidePt = fminf(vpW, vpH) / pixelsPerPoint;
+    const float vpW = mapping.widthPx, vpH = mapping.heightPx;
+    const float pixelsPerPoint = mapping.pixelsPerPoint;
+    const float shortSidePt = fminf(vpW, vpH) / pixelsPerPoint;
     float radiusPt = shortSidePt * 0.35f;
     bool continuousCapsule = false;
     if (geometry && geometry->valid) {
         radiusPt = geometry->cornerRadiusPt;
         continuousCapsule = geometry->continuousCapsule;
-        // When a small folder zooms via layer transform during open/close (e.g. 64pt <-> 959x1051px),
-        // scale its corner radius continuously toward the 38pt expanded folder radius with no jump.
         float geomShortPt = fminf(geometry->widthPt, geometry->heightPt);
         if (geomShortPt >= 1.0f && shortSidePt > geomShortPt) {
             float zoomFactor = shortSidePt / geomShortPt;
@@ -714,41 +675,36 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
         }
     }
 
-    NSUInteger origSrcW = srcW, origSrcH = srcH;
-    NSUInteger cropW = (NSUInteger)mapping.cropW;
-    NSUInteger cropH = (NSUInteger)mapping.cropH;
-    if (mapping.cropSource) {
-        srcW = cropW;
-        srcH = cropH;
-    }
+    const NSUInteger cropX = (NSUInteger)mapping.cropX;
+    const NSUInteger cropY = (NSUInteger)mapping.cropY;
+    const NSUInteger cropW = (NSUInteger)mapping.cropW;
+    const NSUInteger cropH = (NSUInteger)mapping.cropH;
 
-    // Run Passes 1-4 (low-frequency Gaussian blurs) at half resolution while keeping
-    // sourceTexture and Pass 5 (glassRenderFragment rim/refraction) at full native @3x resolution.
-    NSUInteger blurW = (srcW >= 64) ? ((srcW + 1) / 2) : srcW;
-    NSUInteger blurH = (srcH >= 32) ? ((srcH + 1) / 2) : srcH;
-    float blurScaleX = (float)blurW / (float)srcW;
-    float blurScaleY = (float)blurH / (float)srcH;
-    float blurPixelsPerPoint = pixelsPerPoint * 0.5f * (blurScaleX + blurScaleY);
+    // Half-res 32-bit BGRA8Unorm 2-pass blur (1V + 1H). With CABackdropLayer scale=0.5,
+    // a full-width notification card blurs at ~280x50 px (~14k px total, 32-bit).
+    const NSUInteger blurW = (cropW >= 64) ? ((cropW + 1) / 2) : cropW;
+    const NSUInteger blurH = (cropH >= 32) ? ((cropH + 1) / 2) : cropH;
+    const float blurScaleX = (float)blurW / (float)cropW;
+    const float blurScaleY = (float)blurH / (float)cropH;
+    const float blurPixelsPerPoint = pixelsPerPoint * 0.5f * (blurScaleX + blurScaleY);
 
-    MTLPixelFormat destFormat = destinationTexture.pixelFormat;
-    MTLPixelFormat scratchFormat = destFormat;
     LNNotificationPrefs activePrefs = prefs ? *prefs : LNNotificationDefaultPrefs();
     LNNotificationSanitizePrefs(&activePrefs);
 
-    RenderUniformSet uniforms{};
-    bool needsBlur = true;
+    // Always use 32-bit BGRA8Unorm for blur scratch (half the bandwidth of 64-bit BGRA10_XR).
+    const MTLPixelFormat destFormat = destinationTexture.pixelFormat;
+    const MTLPixelFormat scratchFormat = MTLPixelFormatBGRA8Unorm;
+    const uintptr_t cmdKey = (uintptr_t)(__bridge void *)commandBuffer;
+
     PipelineSet pipes{};
     id<MTLBuffer> quadBuffer = nil;
     id<MTLTexture> clearTex = nil;
-    id<MTLBuffer> detailWeights = nil;
-    id<MTLBuffer> coarseWeights = nil;
-    id<MTLTexture> croppedSource = nil;
+    id<MTLBuffer> blurWeights = nil;
     id<MTLTexture> scratchA = nil;
-    id<MTLTexture> detailTex = nil;
-    id<MTLTexture> coarseTex = nil;
-    uint64_t ownedTripleId = 0;
-    uint64_t ownedCropId = 0;
-    const uintptr_t cmdKey = (uintptr_t)(__bridge void *)commandBuffer;
+    id<MTLTexture> blurTex = nil;
+    uint64_t ownedPairId = 0;
+    RenderUniformSet uniforms{};
+    bool needsBlur = false;
 
     {
         ScopedUnfairLock guard(&gRenderLock);
@@ -758,163 +714,143 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
         quadBuffer = EnsureQuadBufferLocked(device);
         clearTex = EnsureClearTextureLocked(device);
         if (!quadBuffer || !clearTex) return NO;
+        if (!EnsurePipelinesLocked(device, library, scratchFormat, destFormat, &pipes)) return NO;
 
-        const LNRenderUniformKey uKey{vpW, vpH, radiusPt, pixelsPerPoint, blurPixelsPerPoint,
-                                      isDark, continuousCapsule, activePrefs};
+        LNRenderUniformKey uKey{vpW, vpH, radiusPt, pixelsPerPoint, blurPixelsPerPoint,
+                                isDark, continuousCapsule, activePrefs};
         uniforms = gUniformCache.get(uKey, BuildRenderUniformSet);
-        needsBlur = (uniforms.detailRadius > 0 && uniforms.coarseRadius > 0);
+        needsBlur = (uniforms.blurRadius > 0);
 
-        bool checkedOutTriple = false;
         if (needsBlur) {
-            // Metal executes render passes sequentially within one MTLCommandBuffer, and
-            // Passes 1-4 overwrite scratch textures with MTLLoadActionDontCare before Pass 5
-            // reads them. Reuse the same scratch triple across same-sized surfaces in the
-            // same frame/commandBuffer to cut VRAM churn and completion handlers by ~80-90%.
+            blurWeights = WeightsBufferLocked(device, uniforms.blurRadius, uniforms.blurSigma);
+            if (!blurWeights) return NO;
+            // Reuse ANY active scratch pair in this commandBuffer large enough for (blurW, blurH):
+            // Metal executes render passes sequentially, so all ~20 cards in a frame share 2 small
+            // 32-bit BGRA8Unorm textures with zero extra allocations or completion handlers.
             if (gActiveCmdScratch) {
                 for (const auto &entry : *gActiveCmdScratch) {
-                    if (entry.cmdKey == cmdKey && entry.width == blurW && entry.height == blurH &&
-                        (entry.format == scratchFormat || entry.format == MTLPixelFormatBGRA8Unorm)) {
-                        scratchFormat = entry.format;
+                    if (entry.cmdKey == cmdKey && entry.format == scratchFormat &&
+                        entry.width >= blurW && entry.height >= blurH) {
                         scratchA = entry.scratchA;
-                        detailTex = entry.detailTex;
-                        coarseTex = entry.coarseTex;
+                        blurTex = entry.blurTex;
                         break;
                     }
                 }
             }
             if (!scratchA) {
-                scratchA = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-                if (!scratchA && scratchFormat != MTLPixelFormatBGRA8Unorm) {
-                    scratchFormat = MTLPixelFormatBGRA8Unorm;
-                    scratchA = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-                }
-                if (!scratchA) return NO;
-                checkedOutTriple = true;
-            }
-        }
-
-        if (!EnsurePipelinesLocked(device, library, scratchFormat, destFormat, &pipes)) {
-            if (checkedOutTriple) {
-                for (auto &slot : *gTexturePool) if (slot.texture == scratchA) { slot.inUse = false; break; }
-            }
-            return NO;
-        }
-        bool checkedOutCrop = false;
-        if (mapping.cropSource) {
-            if (gActiveCmdCrop) {
-                for (const auto &entry : *gActiveCmdCrop) {
-                    if (entry.cmdKey == cmdKey && entry.width == cropW && entry.height == cropH &&
-                        entry.format == scratchFormat) {
-                        croppedSource = entry.texture;
-                        break;
-                    }
-                }
-            }
-            if (!croppedSource) {
-                croppedSource = CheckoutScratchLocked(device, cropW, cropH, scratchFormat);
-                if (!croppedSource) {
-                    if (checkedOutTriple) {
-                        for (auto &slot : *gTexturePool) if (slot.texture == scratchA) { slot.inUse = false; break; }
-                    }
+                // Warm minimum floor (320x128 = 160KB) covers all standard banners/cards/orbs in one slot.
+                NSUInteger reqW = blurW < 320u ? 320u : blurW;
+                NSUInteger reqH = blurH < 128u ? 128u : blurH;
+                scratchA = CheckoutBucketedScratchLocked(device, reqW, reqH, scratchFormat);
+                blurTex = scratchA ? CheckoutBucketedScratchLocked(device, reqW, reqH, scratchFormat) : nil;
+                if (!scratchA || !blurTex) {
+                    CheckinScratchPairLocked(scratchA, blurTex);
                     return NO;
                 }
-                checkedOutCrop = true;
-            }
-        }
-        if (needsBlur) {
-            detailWeights = WeightsBufferLocked(device, uniforms.detailRadius, uniforms.detailSigma);
-            coarseWeights = WeightsBufferLocked(device, uniforms.coarseRadius, uniforms.coarseSigma);
-            if (checkedOutTriple) {
-                detailTex = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-                coarseTex = CheckoutScratchLocked(device, blurW, blurH, scratchFormat);
-            }
-            if (!detailWeights || !coarseWeights || !detailTex || !coarseTex) {
-                if (checkedOutTriple || checkedOutCrop) {
-                    for (auto &slot : *gTexturePool) {
-                        if ((checkedOutTriple && (slot.texture == scratchA || slot.texture == detailTex || slot.texture == coarseTex)) ||
-                            (checkedOutCrop && croppedSource && slot.texture == croppedSource)) {
-                            slot.inUse = false;
-                        }
-                    }
+                ownedPairId = ++gCmdScratchSeq;
+                if (!gActiveCmdScratch) gActiveCmdScratch = new std::vector<ActiveCmdScratch>();
+                if (gActiveCmdScratch->size() < kMaxActiveCmdEntries) {
+                    NSUInteger sharedW = scratchA.width < blurTex.width ? scratchA.width : blurTex.width;
+                    NSUInteger sharedH = scratchA.height < blurTex.height ? scratchA.height : blurTex.height;
+                    gActiveCmdScratch->push_back({cmdKey, ownedPairId, sharedW, sharedH,
+                                                  scratchFormat, scratchA, blurTex});
                 }
-                return NO;
-            }
-        }
-        if (checkedOutTriple) {
-            ownedTripleId = ++gCmdScratchSeq;
-            if (!gActiveCmdScratch) gActiveCmdScratch = new std::vector<ActiveCmdScratch>();
-            if (gActiveCmdScratch->size() < kMaxActiveCmdEntries) {
-                gActiveCmdScratch->push_back({cmdKey, ownedTripleId, blurW, blurH, scratchFormat,
-                                              scratchA, detailTex, coarseTex});
-            }
-        }
-        if (checkedOutCrop && croppedSource) {
-            ownedCropId = ++gCmdScratchSeq;
-            if (!gActiveCmdCrop) gActiveCmdCrop = new std::vector<ActiveCmdCrop>();
-            if (gActiveCmdCrop->size() < kMaxActiveCmdEntries) {
-                gActiveCmdCrop->push_back({cmdKey, ownedCropId, cropW, cropH, scratchFormat, croppedSource});
             }
         }
     }
 
-    if (ownedTripleId || ownedCropId) {
-        id<MTLTexture> cbT0 = ownedTripleId ? scratchA : nil;
-        id<MTLTexture> cbT1 = ownedTripleId ? detailTex : nil;
-        id<MTLTexture> cbT2 = ownedTripleId ? coarseTex : nil;
-        id<MTLTexture> cbCrop = ownedCropId ? croppedSource : nil;
+    if (ownedPairId) {
+        id<MTLTexture> cbT0 = scratchA;
+        id<MTLTexture> cbT1 = blurTex;
         [commandBuffer addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) {
-            ReleaseActiveCmdResources(ownedTripleId, cbT0, cbT1, cbT2, ownedCropId, cbCrop);
+            ReleaseActiveCmdScratch(ownedPairId, cbT0, cbT1);
         }];
     }
 
-    if (croppedSource) {
-        if (!EncodeCropPass(commandBuffer, pipes.blurH, sourceTexture, croppedSource,
-                            origSrcW, origSrcH,
-                            (NSUInteger)mapping.cropX, (NSUInteger)mapping.cropY,
-                            cropW, cropH))
-            return NO;
-        sourceTexture = croppedSource;
-    }
+    // Exact source sub-rect UVs + half-texel clamp (eliminates separate crop pass completely).
+    const float srcU0 = (float)cropX / (float)origSrcW;
+    const float srcV0 = (float)cropY / (float)origSrcH;
+    const float srcUSpan = (float)cropW / (float)origSrcW;
+    const float srcVSpan = (float)cropH / (float)origSrcH;
+    const float srcU1 = srcU0 + srcUSpan;
+    const float srcV1 = srcV0 + srcVSpan;
+    const float srcMinU = ((float)cropX + 0.5f) / (float)origSrcW;
+    const float srcMinV = ((float)cropY + 0.5f) / (float)origSrcH;
+    const float srcMaxU = ((float)(cropX + cropW) - 0.5f) / (float)origSrcW;
+    const float srcMaxV = ((float)(cropY + cropH) - 0.5f) / (float)origSrcH;
+    const simd_float4 srcBounds = simd_make_float4(srcMinU, srcMinV,
+                                                   fmaxf(srcMaxU, srcMinU),
+                                                   fmaxf(srcMaxV, srcMinV));
+
+    simd_float4 blurRect = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
+    simd_float4 blurBounds = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
 
     if (needsBlur) {
-        // Preserve all four passes and their ordering; stop on encoder failure.
-        if (!EncodeBlurPass(commandBuffer, pipes.blurV, quadBuffer, sourceTexture, scratchA, detailWeights, uniforms.detailRadius) ||
-            !EncodeBlurPass(commandBuffer, pipes.blurH, quadBuffer, scratchA, detailTex, detailWeights, uniforms.detailRadius) ||
-            !EncodeBlurPass(commandBuffer, pipes.blurV, quadBuffer, detailTex, scratchA, coarseWeights, uniforms.coarseRadius) ||
-            !EncodeBlurPass(commandBuffer, pipes.blurH, quadBuffer, scratchA, coarseTex, coarseWeights, uniforms.coarseRadius)) return NO;
+        const float scratchW = (float)scratchA.width;
+        const float scratchH = (float)scratchA.height;
+        const float scratchU1 = (float)blurW / scratchW;
+        const float scratchV1 = (float)blurH / scratchH;
+        const float scratchMinU = 0.5f / scratchW;
+        const float scratchMinV = 0.5f / scratchH;
+        const float scratchMaxU = ((float)blurW - 0.5f) / scratchW;
+        const float scratchMaxV = ((float)blurH - 0.5f) / scratchH;
+        const simd_float4 scratchBounds = simd_make_float4(scratchMinU, scratchMinV,
+                                                           fmaxf(scratchMaxU, scratchMinU),
+                                                           fmaxf(scratchMaxV, scratchMinV));
+        // Pass 1 (Vertical): read cropped sourceTexture -> write scratchA (0..blurW, 0..blurH)
+        const simd_float2 vTexel = simd_make_float2(0.0f, srcVSpan / (float)blurH);
+        if (!EncodeSubrectBlurPass(commandBuffer, pipes.blurV, sourceTexture, scratchA,
+                                   blurW, blurH, srcU0, srcV0, srcU1, srcV1,
+                                   srcBounds, vTexel, blurWeights, uniforms.blurRadius)) {
+            return NO;
+        }
+        // Pass 2 (Horizontal): read scratchA (0..blurW, 0..blurH) -> write blurTex (0..blurW, 0..blurH)
+        const simd_float2 hTexel = simd_make_float2(1.0f / scratchW, 0.0f);
+        if (!EncodeSubrectBlurPass(commandBuffer, pipes.blurH, scratchA, blurTex,
+                                   blurW, blurH, 0.0f, 0.0f, scratchU1, scratchV1,
+                                   scratchBounds, hTexel, blurWeights, uniforms.blurRadius)) {
+            return NO;
+        }
+        const float bTexW = (float)blurTex.width;
+        const float bTexH = (float)blurTex.height;
+        const float bMinU = 0.5f / bTexW;
+        const float bMinV = 0.5f / bTexH;
+        const float bMaxU = ((float)blurW - 0.5f) / bTexW;
+        const float bMaxV = ((float)blurH - 0.5f) / bTexH;
+        blurRect = simd_make_float4(0.0f, 0.0f, (float)blurW / bTexW, (float)blurH / bTexH);
+        blurBounds = simd_make_float4(bMinU, bMinV, fmaxf(bMaxU, bMinU), fmaxf(bMaxV, bMinV));
     } else {
-        detailTex = sourceTexture;
-        coarseTex = sourceTexture;
+        blurTex = sourceTexture;
+        blurRect = simd_make_float4(srcU0, srcV0, srcUSpan, srcVSpan);
+        blurBounds = srcBounds;
     }
 
-    // Pass 5: original TheseusShaders.metal glassRenderFragment into QuartzCore destination
-    const LNTheseusGlassParams &params = uniforms.glass;
+    // Pass 3: optimized Theseus glassRenderFragment directly into QuartzCore destination
+    LNTheseusGlassParams params = uniforms.glass;
+    params.flexBigRed = simd_make_float4(srcU0, srcV0, srcUSpan, srcVSpan);
+    params.flexBigGreen = srcBounds;
+    params.lens26Red0 = blurRect;
+    params.lens26Green0 = blurBounds;
     static const LNTheseusMergeShape kZeroMergeShapes[8] = {};
 
     MTLRenderPassDescriptor *finalPass = [MTLRenderPassDescriptor renderPassDescriptor];
     finalPass.colorAttachments[0].texture = destinationTexture;
-    // NEVER clear destinationTexture to (0, 0, 0, 0): QuartzCore backdrop surfaces
-    // (BGRA10_XR / opaque backdrop composite) turn cleared pixels outside the active
-    // viewport into solid pure black (RGB=0..5) lines on right/bottom edges. Use
-    // DontCare when writing the full destination texture, and Load when writing a
-    // strict sub-rect inside a pooled backing texture so surrounding pixels stay intact.
+    // NEVER clear destinationTexture to (0, 0, 0, 0).
     finalPass.colorAttachments[0].loadAction = mapping.coversFullDestination ? MTLLoadActionDontCare : MTLLoadActionLoad;
     finalPass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
     id<MTLRenderCommandEncoder> enc = [commandBuffer renderCommandEncoderWithDescriptor:finalPass];
     if (!enc) return NO;
 
-    // Anchor finalPass strictly to QuartzCore's active destination surface bounds
-    // (dstX, dstY, vpW, vpH) so all four rims land inside the composited rect.
     MTLViewport viewport = { (double)mapping.dstX, (double)mapping.dstY, (double)vpW, (double)vpH, 0.0, 1.0 };
     [enc setViewport:viewport];
 
     [enc setRenderPipelineState:pipes.composite];
     [enc setVertexBuffer:quadBuffer offset:0 atIndex:0];
-    [enc setFragmentTexture:detailTex atIndex:0];
+    [enc setFragmentTexture:sourceTexture atIndex:0];
     [enc setFragmentTexture:sourceTexture atIndex:1];
     [enc setFragmentTexture:clearTex atIndex:2];
-    [enc setFragmentTexture:coarseTex atIndex:3];
+    [enc setFragmentTexture:blurTex atIndex:3];
     [enc setFragmentTexture:clearTex atIndex:4];
     [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
     [enc setFragmentBytes:kZeroMergeShapes length:sizeof(kZeroMergeShapes) atIndex:1];
@@ -938,6 +874,5 @@ void LNTheseusRendererShutdown(void) {
     if (gTexturePool) gTexturePool->clear();
     if (gWeightsCache) gWeightsCache->clear();
     if (gActiveCmdScratch) gActiveCmdScratch->clear();
-    if (gActiveCmdCrop) gActiveCmdCrop->clear();
     gPoolFrameSeq = 0;
 }

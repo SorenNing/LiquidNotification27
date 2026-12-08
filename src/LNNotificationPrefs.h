@@ -118,7 +118,6 @@ static inline bool LNNotificationSavePrefs(const LNNotificationPrefs *inPrefs) {
     if (fd < 0) return false;
     bool ok = write(fd, &clean, sizeof(clean)) == (ssize_t)sizeof(clean);
     if (ok) fchmod(fd, 0644);
-    if (ok) fsync(fd);
     close(fd);
     if (ok && rename(tmp, LN_NOTIF_PREFS_SNAPSHOT_PATH) == 0) {
         chmod(LN_NOTIF_PREFS_SNAPSHOT_PATH, 0644);

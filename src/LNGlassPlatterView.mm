@@ -538,6 +538,7 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 
 @interface LNGlassPlatterView ()
 @property(nonatomic, strong) LNBackdropView *backdropView;
+@property(nonatomic, strong) CALayer *rearStackLayer;
 @property(nonatomic, strong) LNGlassBinding *binding;
 @property(nonatomic) CGRect lastShadowBounds;
 @property(nonatomic) CGFloat lastShadowRadius;
@@ -600,6 +601,11 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
         LNFrontPrefs = LNNotificationLoadPrefs();
         LNFrontPrefsLoaded = YES;
     }
+    if (_notificationStackDepth > 0) {
+        self.layer.shadowOpacity = 0.0f;
+        self.layer.shadowPath = NULL;
+        return;
+    }
     float opacity = LNPrefsShadowOpacity(&LNFrontPrefs);
     self.layer.shadowOpacity = opacity;
     self.layer.shadowRadius = (CGFloat)LNPrefsShadowRadiusPt(&LNFrontPrefs);
@@ -609,6 +615,53 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     } else {
         _lastShadowBounds = CGRectNull;
     }
+}
+
+- (void)ln_updateRearStackAppearanceWithBounds:(CGRect)bounds radius:(CGFloat)radius isDark:(BOOL)isDark {
+    if (!_rearStackLayer) {
+        _rearStackLayer = [CALayer layer];
+        _rearStackLayer.cornerCurve = kCACornerCurveContinuous;
+        _rearStackLayer.masksToBounds = YES;
+        _rearStackLayer.borderWidth = 0.5;
+        [self.layer addSublayer:_rearStackLayer];
+    }
+    BOOL deep = (_notificationStackDepth >= 2);
+    UIColor *fill = isDark
+        ? [UIColor colorWithRed:0.11 green:0.12 blue:0.14 alpha:(deep ? 0.36 : 0.50)]
+        : [UIColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:(deep ? 0.34 : 0.48)];
+    UIColor *border = isDark
+        ? [UIColor colorWithWhite:1.0 alpha:(deep ? 0.12 : 0.20)]
+        : [UIColor colorWithWhite:1.0 alpha:(deep ? 0.24 : 0.38)];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _rearStackLayer.hidden = NO;
+    if (!CGRectEqualToRect(_rearStackLayer.frame, bounds)) _rearStackLayer.frame = bounds;
+    if (fabs(_rearStackLayer.cornerRadius - radius) > 0.001) _rearStackLayer.cornerRadius = radius;
+    _rearStackLayer.backgroundColor = fill.CGColor;
+    _rearStackLayer.borderColor = border.CGColor;
+    [CATransaction commit];
+}
+
+- (void)setNotificationStackDepth:(NSUInteger)notificationStackDepth {
+    NSUInteger clamped = MIN(notificationStackDepth, (NSUInteger)2);
+    if (_notificationStackDepth == clamped) return;
+    _notificationStackDepth = clamped;
+    if (clamped == 0) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (_rearStackLayer) _rearStackLayer.hidden = YES;
+        _backdropView.hidden = NO;
+        [self ln_applyShadowPrefs];
+        [CATransaction commit];
+    } else {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _backdropView.hidden = YES;
+        self.layer.shadowOpacity = 0.0f;
+        self.layer.shadowPath = NULL;
+        [CATransaction commit];
+    }
+    [self ln_refreshGeometry];
 }
 
 - (void)ln_reloadPrefs {
@@ -738,10 +791,24 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     if (!(radius > 0.0 && isfinite(radius))) radius = MIN(w, h) * 0.24;
     if (radius > halfShort) radius = halfShort;
 
+    BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    if (_notificationStackDepth > 0) {
+        [self ln_deactivate];
+        if (!_backdropView.hidden) _backdropView.hidden = YES;
+        [self ln_updateRearStackAppearanceWithBounds:bounds radius:radius isDark:isDark];
+        return;
+    }
+    if (_rearStackLayer && !_rearStackLayer.hidden) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _rearStackLayer.hidden = YES;
+        _backdropView.hidden = NO;
+        [CATransaction commit];
+    }
+
     CGFloat screenScale = self.traitCollection.displayScale;
     if (screenScale < 1.0) screenScale = self.window.screen.scale;
     if (screenScale < 1.0) screenScale = 3.0;
-    BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
     BOOL isCapsule = self.continuousCapsule || (radius >= halfShort - 0.5);
     BOOL probe = (readyState == LN_NOTIF_READY_PROBE_FALLBACK);
 

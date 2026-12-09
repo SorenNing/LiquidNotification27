@@ -31,7 +31,7 @@ def main():
     ctrl = dict(line.split(': ', 1) for line in (P / 'control').read_text().splitlines() if ': ' in line)
     assert ctrl['Package'] == cfg['package'] == 'com.ning.liquidnotification'
     assert ctrl['Name'] == cfg['displayName'] == 'Notification 27'
-    assert ctrl['Version'] == cfg['version'] == '0.1.2'
+    assert ctrl['Version'] == cfg['version'] == '0.1.3'
     assert ctrl['Author'] == 'Ning' and ctrl['Maintainer'] == 'Ning'
     assert ctrl['Conflicts'] == 'com.ning.notificationplatterglass'
     assert 'preferenceloader' in ctrl['Depends']
@@ -67,13 +67,14 @@ def main():
 
     backboard_render = (P / 'backboard/LNBackboardRender.mm').read_text()
     assert 'MatchesSurfaceBoundsPairAt' in backboard_render, 'World-origin bounds calibration required'
-    assert '@"version": @"0.1.2"' in backboard_render
+    assert '@"version": @"0.1.3"' in backboard_render
 
     platter_view = (P / 'src/LNGlassPlatterView.mm').read_text()
     assert 'LNSetIfChanged(layer, @"ignoresScreenClip", @NO)' in platter_view
     assert 'LNSetIfChanged(layer, @"scale", @0.5)' in platter_view
     assert 'LNSetIfChanged(layer, @"reducesCaptureBitDepth", @YES)' in platter_view
     assert 'setReducesCaptureBitDepth:' in platter_view
+    assert 'notificationStackDepth' in platter_view and 'rearStackLayer' in platter_view
     assert 'LNPrefsShadowOpacity' in platter_view
     assert 'LNBackboardReadyState' in platter_view
     assert 'LN_NOTIF_PREFS_CHANGED_NOTIFY' in platter_view
@@ -81,17 +82,20 @@ def main():
     refresh_body = platter_view.split('- (void)ln_refreshGeometry {', 1)[1]
     assert 'binding.variant ^=' not in refresh_body, 'ln_refreshGeometry must not flip variant per resize'
 
-    # Fail-closed guard in hooks and action glass
+    # Fail-closed guard & 0.1.3 stack/rear-content dimming in hooks and action glass
     hooks = (P / 'src/LNNotificationHooks.mm').read_text()
     actions = (P / 'src/LNActionGlass.mm').read_text()
     assert 'LNBackboardIsReady()' in hooks and 'LNBackboardIsReady()' in actions
     assert 'LNRestoreAllMaterials()' in hooks and 'LNRestoreAllActionGlass()' in hooks
+    assert 'LNApplyRearStackContent' in hooks and 'LNRestoreRearStackContent' in hooks
+    assert 'LNStackCoversRear' in hooks and 'NCNotificationListView' in hooks
+    assert 'LNActionSetBackdropPaused' in actions
 
     # Native system Settings bundle contracts (pure PSListController, 17 titled sliders, 0..100 default 50, zero icons)
     info = plistlib.loads((P / 'prefs/Resources/Info.plist').read_bytes())
     assert info['CFBundleExecutable'] == 'LiquidNotificationPrefs'
-    assert info['CFBundleShortVersionString'] == '0.1.2'
-    assert info['CFBundleVersion'] == '0.1.2'
+    assert info['CFBundleShortVersionString'] == '0.1.3'
+    assert info['CFBundleVersion'] == '0.1.3'
     assert info['NSPrincipalClass'] == 'LNPrefsController'
 
     entry = plistlib.loads((P / 'prefs/Notification27.plist').read_bytes())['entry']
@@ -140,9 +144,10 @@ def main():
         assert proof['opaqueBackdropOutsideSDF'] is True
         assert proof['deadItemAndHalfResSkipped'] is True
         assert proof['resolutionInvariantEdgeShade'] is True
+        assert proof['adaptiveLegibilityVeil'] is True
         assert proof['patchSites'] == 15
 
-    print('CONTRACTS OK: Notification 27 0.1.2 isolation, 17-slider native Settings & low-power invariants verified')
+    print('CONTRACTS OK: Notification 27 0.1.3 isolation, stack cleanliness, legibility veil & 17-slider invariants verified')
 
 
 if __name__ == '__main__':

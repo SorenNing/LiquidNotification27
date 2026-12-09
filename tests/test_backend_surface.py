@@ -14,6 +14,7 @@ HARNESS = r'''
 #include "LNNotificationIPC.h"
 #include "LNNotificationPrefs.h"
 #include "LNNotificationSlots.h"
+#include "LNStackGeometry.h"
 
 __SURFACE_MAPPING__
 
@@ -172,7 +173,18 @@ int main(void) {
     LNNotificationReleaseSlot(used, LN_NOTIF_MAX_SLOTS, 42);
     assert(LNNotificationAcquireSlot(used, LN_NOTIF_MAX_SLOTS) == 42);
 
-    printf("BACKEND SURFACE, IPC & 17-SLIDER PREFS OK\n");
+    // 12. 0.1.3 stack coverage geometry (2-card, 3-card scaled stack, expanded cards)
+    LNStackRect front = {14.0, 400.0, 402.0, 80.0};
+    LNStackRect rear1 = {26.0, 412.0, 378.0, 80.0}; // 94% width, 12pt peek tail
+    LNStackRect rear2 = {46.0, 426.0, 338.0, 80.0}; // 84% width, 26pt peek tail
+    LNStackRect nextCard = {14.0, 490.0, 402.0, 80.0}; // normal expanded sibling below
+    assert(LNStackCoversRear(front, rear1));
+    assert(LNStackCoversRear(front, rear2));
+    assert(LNStackCoversRear(rear1, rear2));
+    assert(!LNStackCoversRear(front, nextCard));
+    assert(!LNStackCoversRear(rear1, front));
+
+    printf("BACKEND SURFACE, IPC, STACK GEOMETRY & 17-SLIDER PREFS OK\n");
     return 0;
 }
 '''

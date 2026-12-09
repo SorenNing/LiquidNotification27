@@ -1,6 +1,11 @@
-# Notification 27 (`LiquidNotification27`) 0.1.2
+# Notification 27 (`LiquidNotification27`) 0.1.3
 
-Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for minimal GPU/CPU load, zero scroll stutter, and low thermals under dense multi-card notification lists.
+Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for crisp text legibility, clean stacked cards, and minimal GPU/CPU load.
+
+## 0.1.3 Stack Cleanliness & Text Legibility Fixes
+- **Stacked Rear-Card Isolation (`LNStackGeometry.h`, `LNNotificationHooks.mm`, `LNGlassPlatterView.mm`)**: Detects `NCNotificationListView` collapsed stacks (depth 1 & 2, including scaled rear cards), disables `CABackdropLayer` / Metal refraction & heavy shadow on rear stacked cards (replacing with a clean lightweight frosted edge layer), and fades rear stacked card foreground content (`alpha = 0`, restored automatically on expand/teardown) so zero ghost text or nested refraction boxes bleed through the front glass.
+- **Luminance-Adaptive Interior Legibility Veil (`tools/notification-lighting.py`)**: Keeps the outer `0..2pt` liquid-glass refraction rim crystal clear while smoothly applying a live backdrop-luminance-driven frosted veil across the text interior (frosted white floor for Light Mode black text over dark sky/hair/trees; smoked dark floor for Dark Mode white text over bright clouds), zero extra texture fetches.
+- **Text-Safe Max Refraction Width (`src/LNNotificationPrefs.h`)**: Caps max `edgeWidth` at `18pt` (default `50` remains `10pt`) so high refraction settings never warp the central text zone.
 
 ## 0.1.2 Performance & Thermal Architecture
 - **2-Pass 32-bit `BGRA8Unorm` Blur + Direct Sub-Rect UV Clamping**: Replaces the 4-pass 64-bit `BGRA10_XR` blur chain and per-card `EncodeCropPass` with a single 2-pass (1V + 1H) `BGRA8Unorm` low-res blur using half-texel UV clamping.

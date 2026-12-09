@@ -58,6 +58,7 @@ def main():
         assert 'constant float4& uvBounds [[buffer(2)]]' in text
         assert 'if (!nativeGlass && frameDist < 0.0)' in text
         assert 'outsideBackdrop' in text
+        assert 'lnApplyAdaptiveLegibilityVeil' in text
         assert 'params.flexBigBlue.x' in text
         assert 'params.flexBigBlue.y' in text
         assert 'params.flexBigBlue.z' in text
@@ -105,10 +106,31 @@ def main():
     e15_light = integrate_rim_pt(1.5, False)
     assert abs(e3_light - e15_light) / e3_light < 0.02, f'Light rim pt energy mismatch: {e3_light} vs {e15_light}'
 
+    # Verify 0.1.3 adaptive legibility veil guarantees high contrast on dark & bright wallpapers
+    def apply_veil(lum, is_light, depth_pt=14.0):
+        t = max(0.0, min(1.0, (depth_pt - 2.0) / 8.0))
+        core = t * t * (3.0 - 2.0 * t)
+        if is_light:
+            deficit = max(0.0, min(1.0, (0.76 - lum) / 0.76))
+            a = min(0.78, 0.16 + (0.34 + deficit * 0.44 - 0.16) * core)
+            return lum * (1.0 - a) + 0.96 * a
+        else:
+            excess = max(0.0, min(1.0, (lum - 0.26) / 0.74))
+            a = min(0.74, 0.14 + (0.26 + excess * 0.48 - 0.14) * core)
+            return lum * (1.0 - a) + 0.09 * a
+
+    # Light mode black text over pitch-black hair (0.03) and dark blue sky (0.22) lifts to >= 0.68
+    assert apply_veil(0.03, True) >= 0.68
+    assert apply_veil(0.22, True) >= 0.68
+    # Dark mode white text over bright white cloud (0.90) pulls down to <= 0.36
+    assert apply_veil(0.90, False) <= 0.36
+    # Outer rim (depth_pt=1.0) stays crystal-clear (< 0.20 veil)
+    assert apply_veil(0.03, True, depth_pt=1.0) < 0.22
+
     # Setting dark_gain=0 and inner_soft_gain=0 zeroes out all dark edge/shade alpha
     assert shade_alpha(0.5, 1.0, 0.0, True, dark_gain=0.0, inner_soft_gain=0.0) == 0.0
     assert shade_alpha(-10.0, 1.0, 0.0, True, dark_gain=0.0, inner_soft_gain=0.0) == 0.0
-    print('LIGHTING GAIN OK: dynamic flexBigBlue lighting, resolution invariance (@3x/@1.5x) & low-power shader verified')
+    print('LIGHTING GAIN OK: adaptive legibility veil, flexBigBlue lighting, resolution invariance & low-power shader verified')
 
 
 if __name__ == '__main__':

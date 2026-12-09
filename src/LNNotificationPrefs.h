@@ -159,7 +159,7 @@ static inline float LNPrefsOuterRefractionScale(const LNNotificationPrefs *p) {
     return LNMapSlider3(p->outerRefraction, 0.0f, 1.0f, 2.0f);
 }
 static inline float LNPrefsEdgeWidthPt(const LNNotificationPrefs *p) {
-    return LNMapSlider3(p->edgeWidth, 2.0f, 10.0f, 26.0f);
+    return LNMapSlider3(p->edgeWidth, 2.0f, 10.0f, 18.0f);
 }
 static inline float LNPrefsChromaticSplitPt(const LNNotificationPrefs *p) {
     return LNMapSlider3(p->chromaticSpread, 0.0f, 1.5f, 8.0f);

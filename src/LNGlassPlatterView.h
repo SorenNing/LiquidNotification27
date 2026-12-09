@@ -19,6 +19,7 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback);
 @interface LNGlassPlatterView : UIView
 @property(nonatomic) CGFloat glassCornerRadius;
 @property(nonatomic) BOOL continuousCapsule;
+@property(nonatomic) NSUInteger notificationStackDepth;
 - (void)ln_refreshGeometry;
 - (void)ln_deactivate;
 @end

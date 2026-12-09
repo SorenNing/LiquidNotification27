@@ -228,6 +228,26 @@ static float lnNotifPlatterShadeAlpha(float distance, float normalX, float norma
     return clamp(rimAlpha + softAlpha, 0.0f, 1.0f);
 }
 
+static inline float3 lnApplyAdaptiveLegibilityVeil(float3 inside, float frameD, float px,
+                                                   constant GlassParams& params) {
+    // Keep the outer 0..2pt liquid-glass refraction rim crystal clear, then smoothly
+    // protect notification text readability across the interior using live backdrop luminance.
+    float depthPt = max(-frameD, 0.0f) / max(px, 0.5f);
+    float coreMask = smoothstep(2.0f, 10.0f, depthPt);
+    float bgLum = dot(clamp(inside, 0.0f, 1.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    if (params.glassHighlight.w > 0.5f) {
+        // Light mode (black system text): frosted silver-white floor over dark sky/hair/trees.
+        float darkDeficit = clamp((0.76f - bgLum) / 0.76f, 0.0f, 1.0f);
+        float veilA = mix(0.16f, 0.34f + darkDeficit * 0.44f, coreMask);
+        return mix(inside, float3(0.95f, 0.96f, 0.98f), clamp(veilA, 0.0f, 0.78f));
+    } else {
+        // Dark mode (white system text): smoked dark floor over bright clouds/white wallpaper.
+        float brightExcess = clamp((bgLum - 0.26f) / 0.74f, 0.0f, 1.0f);
+        float veilA = mix(0.14f, 0.26f + brightExcess * 0.48f, coreMask);
+        return mix(inside, float3(0.08f, 0.09f, 0.11f), clamp(veilA, 0.0f, 0.74f));
+    }
+}
+
 '''
 
 OLD_BAND = '''    float band = 0.0;
@@ -259,6 +279,9 @@ NEW_BAND = '''    float3 outside = back;
         outside *= 1.0 - drop;
     }
 
+    if (coverage > 0.0) {
+        inside = lnApplyAdaptiveLegibilityVeil(inside, frameD, px, params);
+    }
     float3 color = mix(outside, inside, coverage);'''
 
 SHADE_COMPOSITE = '''    float shadeAlpha = lnNotifPlatterShadeAlpha(frameD, n.x, n.y, params.glassHighlight.w < 0.5,
@@ -399,6 +422,7 @@ def build(output):
         'opaqueBackdropOutsideSDF': True,
         'deadItemAndHalfResSkipped': True,
         'resolutionInvariantEdgeShade': True,
+        'adaptiveLegibilityVeil': True,
         'vendorSHA256': hashlib.sha256(raw).hexdigest(),
         'generatedSHA256': hashlib.sha256(generated.encode()).hexdigest(),
         'patchSites': sum(c for _, _, c in PATCHES),

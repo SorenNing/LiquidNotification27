@@ -14,6 +14,7 @@ typedef NS_ENUM(NSUInteger, LNActionKind) {
 };
 
 @interface LNActionGlassState : NSObject
+@property(nonatomic, weak) UIView *control;
 @property(nonatomic, weak) UIView *material;
 @property(nonatomic, strong) CALayer *originalMask;
 @property(nonatomic, strong) CALayer *transparentMask;
@@ -40,7 +41,10 @@ static IMP LNQuickOriginalHighlighted = NULL;
 static BOOL LNActionIsClass(UIView *view, const char *name);
 static UIView *LNActionAncestor(UIView *view, const char *name);
 static UIView *LNActionReadView(UIView *view, const char *name);
+static id LNActionReadObject(id target, const char *name);
 static UIView *LNActionReadIvarView(UIView *view, const char *name);
+static void LNActionApplyWallpaperContrast(UIView *control, LNActionKind kind);
+static void LNActionOnLegibilityChanged(void);
 static UIView *LNActionDirectMaterialView(UIView *control);
 static BOOL LNActionContainsForegroundGraphic(UIView *view);
 static UIView *LNActionQuickBackground(UIView *control);
@@ -69,16 +73,46 @@ static UIView *LNActionAncestor(UIView *view, const char *name) {
     return nil;
 }
 
-static UIView *LNActionReadView(UIView *view, const char *name) {
-    if (!view) return nil;
+static id LNActionReadObject(id target, const char *name) {
+    if (!target || !name) return nil;
     SEL sel = sel_registerName(name);
-    Method method = class_getInstanceMethod(object_getClass(view), sel);
+    Method method = class_getInstanceMethod(object_getClass(target), sel);
     if (!method || method_getNumberOfArguments(method) != 2) return nil;
     char result[16] = {0};
     method_getReturnType(method, result, sizeof(result));
     if (result[0] != '@') return nil;
-    id value = ((id (*)(id, SEL))objc_msgSend)(view, sel);
-    return [value isKindOfClass:UIView.class] ? value : nil;
+    return ((id (*)(id, SEL))objc_msgSend)(target, sel);
+}
+
+static UIView *LNActionReadView(UIView *view, const char *name) {
+    id value = LNActionReadObject(view, name);
+    return [value isKindOfClass:UIView.class] ? (UIView *)value : nil;
+}
+
+static void LNActionApplyWallpaperContrast(UIView *control, LNActionKind kind) {
+    if (!control) return;
+    if (kind != LNActionToggle && kind != LNActionClearAll) return;
+    if (LNWallpaperLegibilityStyle() == 0) {
+        UIView *coalescing = LNActionAncestor(control, "NCNotificationListCoalescingControlsView");
+        id settings = coalescing ? LNActionReadObject(coalescing, "legibilitySettings") : nil;
+        if (!settings) {
+            UIView *header = LNActionAncestor(control, "NCNotificationListSectionHeaderView");
+            settings = header ? LNActionReadObject(header, "legibilitySettings") : nil;
+        }
+        if (settings) LNUpdateWallpaperLegibilityFromSettings(settings);
+    }
+    LNApplyWallpaperContrastToView(control, YES);
+}
+
+static void LNActionOnLegibilityChanged(void) {
+    if (!NSThread.isMainThread || !LNOwnedActionStates) return;
+    for (LNActionGlassState *state in LNOwnedActionStates.allObjects) {
+        UIView *control = state.control;
+        if (control && (state.kind == LNActionToggle || state.kind == LNActionClearAll)) {
+            LNApplyWallpaperContrastToView(control, YES);
+            [state.glass ln_refreshGeometry];
+        }
+    }
 }
 
 static UIView *LNActionReadIvarView(UIView *view, const char *name) {
@@ -233,6 +267,7 @@ static void LNActionDetach(LNActionGlassState *state) {
     state.fastPathValid = NO;
     state.kind = LNActionNone;
     state.cachedCornerRadius = 0;
+    if (state.control) LNRestoreWallpaperContrastForView(state.control);
     UIView *material = state.material;
     CALayer *layer = material.layer;
     // Never overwrite another module's replacement mask.
@@ -248,6 +283,7 @@ static void LNActionDetach(LNActionGlassState *state) {
     }
     state.glass = nil;
     state.material = nil;
+    state.control = nil;
     state.originalMask = nil;
     state.transparentMask = nil;
 }
@@ -293,22 +329,33 @@ static BOOL LNUpdateActionGlassFast(UIView *control, LNActionGlassState *state) 
         radius = MIN(baseRadius, shortSide * 0.5);
     }
     if (!(radius > 0 && isfinite(radius))) return NO;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    glass.continuousCapsule = (state.kind == LNActionQuickAction || state.kind == LNActionToggle ||
-                               radius >= shortSide * 0.49);
-    if (fabs(glass.glassCornerRadius - radius) > 0.001) glass.glassCornerRadius = radius;
+    LNActionApplyWallpaperContrast(control, state.kind);
+    BOOL capsule = (state.kind == LNActionQuickAction || state.kind == LNActionToggle ||
+                    radius >= shortSide * 0.49);
     CGRect glassBounds = CGRectMake(0, 0, w, h);
-    if (!CGRectEqualToRect(glass.bounds, glassBounds)) glass.bounds = glassBounds;
-    if (!CGPointEqualToPoint(glass.center, material.center)) glass.center = material.center;
-    if (!CGAffineTransformEqualToTransform(glass.transform, material.transform)) glass.transform = material.transform;
-    if (glass.hidden != material.hidden) glass.hidden = material.hidden;
-    if (fabs(glass.alpha - material.alpha) > 0.001) glass.alpha = material.alpha;
-    if (glass.layer.zPosition != material.layer.zPosition) glass.layer.zPosition = material.layer.zPosition;
+    BOOL dirty = (glass.continuousCapsule != capsule) ||
+                 (fabs(glass.glassCornerRadius - radius) > 0.001) ||
+                 !CGRectEqualToRect(glass.bounds, glassBounds) ||
+                 !CGPointEqualToPoint(glass.center, material.center) ||
+                 !CGAffineTransformEqualToTransform(glass.transform, material.transform) ||
+                 (glass.hidden != material.hidden) ||
+                 (fabs(glass.alpha - material.alpha) > 0.001) ||
+                 (glass.layer.zPosition != material.layer.zPosition);
+    if (dirty) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (glass.continuousCapsule != capsule) glass.continuousCapsule = capsule;
+        if (fabs(glass.glassCornerRadius - radius) > 0.001) glass.glassCornerRadius = radius;
+        if (!CGRectEqualToRect(glass.bounds, glassBounds)) glass.bounds = glassBounds;
+        if (!CGPointEqualToPoint(glass.center, material.center)) glass.center = material.center;
+        if (!CGAffineTransformEqualToTransform(glass.transform, material.transform)) glass.transform = material.transform;
+        if (glass.hidden != material.hidden) glass.hidden = material.hidden;
+        if (fabs(glass.alpha - material.alpha) > 0.001) glass.alpha = material.alpha;
+        if (glass.layer.zPosition != material.layer.zPosition) glass.layer.zPosition = material.layer.zPosition;
+        [CATransaction commit];
+    }
     [glass ln_refreshGeometry];
-    BOOL maskMatches = material.layer.mask == state.transparentMask;
-    [CATransaction commit];
-    return maskMatches;
+    return material.layer.mask == state.transparentMask;
 }
 
 static void LNUpdateActionGlass(UIView *control) {
@@ -344,8 +391,10 @@ static void LNUpdateActionGlass(UIView *control) {
     if (material != nil) {
         LNActionGlassState *previousOwner = objc_getAssociatedObject(material, LNActionMaterialOwnerKey);
         if (previousOwner && previousOwner != state) LNActionDetach(previousOwner);
+        state.control = control;
         state.material = material;
         state.kind = kind;
+        LNActionApplyWallpaperContrast(control, kind);
         if (!LNOwnedActionStates) LNOwnedActionStates = [NSHashTable weakObjectsHashTable];
         if (!LNOwnedActionOverlays) LNOwnedActionOverlays = [NSHashTable weakObjectsHashTable];
         [LNOwnedActionStates addObject:state];
@@ -524,6 +573,7 @@ void LNRefreshActionView(UIView *control) {
 void LNInstallActionGlassHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        LNRegisterLegibilityChangeCallback(^{ LNActionOnLegibilityChanged(); });
         if (NSThread.isMainThread) LNActionInstallAvailable(12);
         else dispatch_async(dispatch_get_main_queue(), ^{ LNActionInstallAvailable(12); });
     });

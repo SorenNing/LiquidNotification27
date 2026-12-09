@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #include <math.h>
@@ -10,6 +11,12 @@
 
 // Scoped SpringBoard notification/banner/summary/live-activity glass host backed by
 // LiquidNotificationBackboard (Folder 27 0.1.15 Theseus Clear Metal pipeline).
+
+@interface LNWeakViewRef : NSObject
+@property(nonatomic, weak) UIView *view;
+@end
+@implementation LNWeakViewRef
+@end
 
 @interface LNStackRegistration : NSObject
 @property(nonatomic, weak) UIView *list;
@@ -26,6 +33,10 @@
 @interface LNStackListState : NSObject
 @property(nonatomic, strong) NSHashTable<LNGlassPlatterView *> *cards;
 @property(nonatomic) BOOL refreshPending;
+@property(nonatomic) BOOL hasNativeStack;
+@property(nonatomic) CGPoint lastViewportOffset;
+@property(nonatomic) CGSize lastViewportSize;
+@property(nonatomic) BOOL hasViewportSample;
 @end
 @implementation LNStackListState
 @end
@@ -39,9 +50,13 @@ static const void *LNPlatterScanPendingKey = &LNPlatterScanPendingKey;
 static const void *LNPlatterScanScheduleTimeKey = &LNPlatterScanScheduleTimeKey;
 static const void *LNHostingScanTimeKey = &LNHostingScanTimeKey;
 static const void *LNOriginalHiddenKey = &LNOriginalHiddenKey;
+static const void *LNMaterialBackdropOrigEnabledKey = &LNMaterialBackdropOrigEnabledKey;
+static const void *LNContrastHostKey = &LNContrastHostKey;
 static const void *LNStackListStateKey = &LNStackListStateKey;
 static const void *LNStackRegistrationKey = &LNStackRegistrationKey;
 static const void *LNStackOrigAlphaKey = &LNStackOrigAlphaKey;
+static const void *LNNativeStackDepthKey = &LNNativeStackDepthKey;
+static const void *LNDimmingStackDepthKey = &LNDimmingStackDepthKey;
 static const CFTimeInterval LNMaterialRescanInterval = 1.50;
 static const CFTimeInterval LNPlatterScanScheduleInterval = 1.00;
 
@@ -52,13 +67,36 @@ static IMP LNOrigSummaryDidMove = NULL;
 static IMP LNOrigMaterialLayout = NULL;
 static IMP LNOrigHostingLayout = NULL;
 static IMP LNOrigStackListLayout = NULL;
+static IMP LNOrigStackListSetGrouped = NULL;
+static IMP LNOrigStackListLayoutGrouped = NULL;
+static IMP LNOrigShortLookDimming = NULL;
+static IMP LNOrigGroupListSetLegibility = NULL;
+static IMP LNOrigCoalescingSetLegibility = NULL;
+static IMP LNOrigSectionHeaderAdjustLegibility = NULL;
+static IMP LNOrigStructuredListAdjustLegibility = NULL;
 static Class LNStackListClass = Nil;
 
 static NSHashTable<UIView *> *LNOwnedMaterials = nil;
 static NSHashTable<LNGlassPlatterView *> *LNOwnedOverlays = nil;
+static NSHashTable<UIView *> *LNContrastHosts = nil;
+static BOOL LNViewportSyncPending = NO;
 static NSUInteger LNScanGeneration = 0;
 
 // Forward declarations for all static helpers
+static id LNReadObjectGetter(id target, const char *name);
+static BOOL LNReadBoolGetter(id target, const char *name, BOOL fallback);
+static void LNSetMaterialBackdropLayerPaused(CALayer *layer, BOOL paused, unsigned depth);
+static void LNSetMaterialBackdropPaused(UIView *material, BOOL paused);
+static void LNProbeLegibilityFromList(UIView *list);
+static UIView *LNContrastTargetForPlatter(UIView *platter, UIView **outList);
+static void LNApplyContrastForMaterial(UIView *material, UIView *platter);
+static void LNRestoreContrastForMaterial(UIView *material);
+static void LNOnWallpaperLegibilityChanged(void);
+static void LNUpdateViewportCulling(void);
+static void LNScheduleViewportCulling(void);
+static NSUInteger LNResolvedNativeDepthForEntry(LNStackRegistration *entry);
+static void LNApplyDepthToEntry(LNStackRegistration *entry, LNGlassPlatterView *overlay, NSUInteger depth);
+static void LNSyncOverlaysForCellOrShortLook(UIView *targetView);
 static UIView *LNAncestorWithClass(UIView *view, NSString *name);
 static BOOL LNHasClassInAncestors(UIView *view, NSString *name);
 static void LNFindLiveActivityContent(UIView *root, BOOL *hasCustomContent, BOOL *hasActivityContent);
@@ -78,6 +116,13 @@ static void LNScheduleStackRefresh(UIView *list);
 static void LNUntrackStackOverlay(LNGlassPlatterView *overlay);
 static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatterView *overlay);
 static void LNStackListLayout(id self, SEL cmd);
+static void LNStackListSetGroupedHook(id self, SEL cmd, BOOL grouped);
+static void LNStackListLayoutGroupedHook(id self, SEL cmd, id view, NSUInteger index, BOOL isExisting, double leadingHeight);
+static void LNShortLookDimmingHook(id self, SEL cmd, CGAffineTransform transform);
+static void LNGroupListSetLegibilityHook(id self, SEL cmd, id settings);
+static void LNCoalescingSetLegibilityHook(id self, SEL cmd, id settings);
+static void LNSectionHeaderAdjustLegibilityHook(id self, SEL cmd, id settings);
+static void LNStructuredListAdjustLegibilityHook(id self, SEL cmd, id settings);
 static void LNRestoreMaterial(UIView *material);
 static void LNUpdateMaterial(UIView *material);
 static void LNCollectMaterials(UIView *root, NSHashTable<UIView *> *materials);
@@ -92,11 +137,226 @@ static void LNScanHostingTree(UIView *root);
 static void LNHostingLayout(id self, SEL cmd);
 static void LNMaterialLayout(id self, SEL cmd);
 static BOOL LNInstallMethod(Class cls, SEL selector, IMP replacement, IMP *original);
+static BOOL LNInstallOneArgObjectMethod(Class cls, SEL selector, IMP replacement, IMP *original);
+static BOOL LNInstallOneArgBoolMethod(Class cls, SEL selector, IMP replacement, IMP *original);
+static BOOL LNInstallTransformMethod(Class cls, SEL selector, IMP replacement, IMP *original);
+static BOOL LNInstallLayoutGroupedMethod(Class cls, SEL selector, IMP replacement, IMP *original);
 static void LNRestoreAllMaterials(void);
 static void LNScanVisibleWindows(NSUInteger generation);
 static void LNScheduleVisibleScans(void);
 static void LNInstallAvailableHooks(unsigned retries);
 static void LNOnBackboardStateChanged(void);
+
+static id LNReadObjectGetter(id target, const char *name) {
+    if (!target || !name) return nil;
+    SEL sel = sel_registerName(name);
+    Method method = class_getInstanceMethod(object_getClass(target), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return nil;
+    char ret[16] = {0};
+    method_getReturnType(method, ret, sizeof(ret));
+    if (ret[0] != '@') return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(target, sel);
+}
+
+static BOOL LNReadBoolGetter(id target, const char *name, BOOL fallback) {
+    if (!target || !name) return fallback;
+    SEL sel = sel_registerName(name);
+    Method method = class_getInstanceMethod(object_getClass(target), sel);
+    if (!method || method_getNumberOfArguments(method) != 2) return fallback;
+    char ret[16] = {0};
+    method_getReturnType(method, ret, sizeof(ret));
+    if (ret[0] != 'B' && ret[0] != 'c') return fallback;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(target, sel);
+}
+
+static void LNSetMaterialBackdropLayerPaused(CALayer *layer, BOOL paused, unsigned depth) {
+    if (!layer || depth > 4) return;
+    static Class backdropCls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ backdropCls = NSClassFromString(@"CABackdropLayer"); });
+    if (backdropCls && [layer isKindOfClass:backdropCls]) {
+        @try {
+            if (paused) {
+                if (!objc_getAssociatedObject(layer, LNMaterialBackdropOrigEnabledKey)) {
+                    id cur = [layer valueForKey:@"enabled"];
+                    NSNumber *saved = [cur isKindOfClass:NSNumber.class] ? cur : @YES;
+                    objc_setAssociatedObject(layer, LNMaterialBackdropOrigEnabledKey, saved, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                id now = [layer valueForKey:@"enabled"];
+                if (![now isKindOfClass:NSNumber.class] || [now boolValue]) {
+                    [layer setValue:@NO forKey:@"enabled"];
+                }
+            } else {
+                NSNumber *saved = objc_getAssociatedObject(layer, LNMaterialBackdropOrigEnabledKey);
+                if (saved) {
+                    [layer setValue:saved forKey:@"enabled"];
+                    objc_setAssociatedObject(layer, LNMaterialBackdropOrigEnabledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
+        } @catch (__unused NSException *exception) {}
+    }
+    for (CALayer *child in layer.sublayers) {
+        LNSetMaterialBackdropLayerPaused(child, paused, depth + 1);
+    }
+}
+
+static void LNSetMaterialBackdropPaused(UIView *material, BOOL paused) {
+    if (!material) return;
+    LNSetMaterialBackdropLayerPaused(material.layer, paused, 0);
+}
+
+static void LNProbeLegibilityFromList(UIView *list) {
+    if (!list || LNWallpaperLegibilityStyle() != 0) return;
+    for (UIView *node = list; node != nil; node = node.superview) {
+        const char *cls = class_getName([node class]);
+        if (!cls) continue;
+        if (strcmp(cls, "NCNotificationListView") == 0) {
+            id ds = LNReadObjectGetter(node, "dataSource");
+            id settings = ds ? LNReadObjectGetter(ds, "legibilitySettings") : nil;
+            if (!settings) {
+                id hdr = LNReadObjectGetter(node, "headerView");
+                if (hdr) settings = LNReadObjectGetter(hdr, "legibilitySettings");
+            }
+            if (settings && LNUpdateWallpaperLegibilityFromSettings(settings)) return;
+        }
+    }
+}
+
+static UIView *LNContrastTargetForPlatter(UIView *platter, UIView **outList) {
+    if (outList) *outList = nil;
+    if (!platter) return nil;
+    // Only adapt text contrast for lock-screen notification list cards & summary platters.
+    // Never override floating foreground-app banners or Live Activities.
+    const char *platterCls = class_getName([platter class]);
+    if (platterCls && strcmp(platterCls, "NCNotificationSummaryPlatterView") == 0) {
+        UIView *list = LNAncestorWithClass(platter, @"NCNotificationListView");
+        if (list) {
+            if (outList) *outList = list;
+            return platter;
+        }
+        return nil;
+    }
+    if (!platterCls || strcmp(platterCls, "PLPlatterView") != 0) return nil;
+    UIView *shortLook = nil;
+    UIView *cell = nil;
+    UIView *list = nil;
+    for (UIView *node = platter.superview; node != nil; node = node.superview) {
+        const char *cls = class_getName([node class]);
+        if (!cls) continue;
+        if (!shortLook && strcmp(cls, "NCNotificationShortLookView") == 0) shortLook = node;
+        else if (!cell && strcmp(cls, "NCNotificationListCell") == 0) cell = node;
+        else if (cell && !list && strcmp(cls, "NCNotificationListView") == 0) {
+            list = node;
+            break;
+        }
+    }
+    if (shortLook && cell && list) {
+        if (outList) *outList = list;
+        return shortLook;
+    }
+    return nil;
+}
+
+static void LNApplyContrastForMaterial(UIView *material, UIView *platter) {
+    if (!material || !platter) return;
+    UIView *list = nil;
+    UIView *target = LNContrastTargetForPlatter(platter, &list);
+    LNWeakViewRef *prevBox = objc_getAssociatedObject(material, LNContrastHostKey);
+    UIView *prev = prevBox.view;
+    if (prev && prev != target) {
+        LNRestoreWallpaperContrastForView(prev);
+        [LNContrastHosts removeObject:prev];
+    }
+    if (!target) {
+        objc_setAssociatedObject(material, LNContrastHostKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (list) LNProbeLegibilityFromList(list);
+    if (!LNContrastHosts) LNContrastHosts = [NSHashTable weakObjectsHashTable];
+    [LNContrastHosts addObject:target];
+    if (!prevBox || prev != target) {
+        LNWeakViewRef *box = [LNWeakViewRef new];
+        box.view = target;
+        objc_setAssociatedObject(material, LNContrastHostKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    LNApplyWallpaperContrastToView(target, YES);
+}
+
+static void LNRestoreContrastForMaterial(UIView *material) {
+    if (!material) return;
+    LNWeakViewRef *prevBox = objc_getAssociatedObject(material, LNContrastHostKey);
+    UIView *prev = prevBox.view;
+    if (prev) {
+        LNRestoreWallpaperContrastForView(prev);
+        [LNContrastHosts removeObject:prev];
+    }
+    objc_setAssociatedObject(material, LNContrastHostKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void LNOnWallpaperLegibilityChanged(void) {
+    if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
+    for (UIView *host in LNContrastHosts.allObjects) {
+        LNApplyWallpaperContrastToView(host, YES);
+    }
+    for (LNGlassPlatterView *overlay in LNOwnedOverlays.allObjects) {
+        [overlay ln_refreshGeometry];
+    }
+}
+
+static void LNUpdateViewportCulling(void) {
+    LNViewportSyncPending = NO;
+    if (!NSThread.isMainThread || !LNBackboardIsReady() || !LNOwnedOverlays) return;
+    for (LNGlassPlatterView *overlay in LNOwnedOverlays.allObjects) {
+        LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
+        if (!entry) continue; // Only viewport-cull notification list cards, never floating banners or Live Activities.
+        UIWindow *win = overlay.window;
+        if (!win || win.hidden || win.alpha <= 0.01) {
+            overlay.viewportCulled = YES;
+            continue;
+        }
+        CGRect rectInWin = [overlay convertRect:overlay.bounds toView:win];
+        CGRect padded = CGRectInset(win.bounds, -120.0, -120.0);
+        BOOL onScreen = !CGRectIsEmpty(rectInWin) && CGRectIntersectsRect(rectInWin, padded);
+        overlay.viewportCulled = !onScreen;
+    }
+}
+
+static void LNScheduleViewportCulling(void) {
+    if (LNViewportSyncPending || !LNOwnedOverlays.count) return;
+    LNViewportSyncPending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ LNUpdateViewportCulling(); });
+}
+
+static NSUInteger LNResolvedNativeDepthForEntry(LNStackRegistration *entry) {
+    if (!entry) return 0;
+    UIView *list = entry.list;
+    BOOL grouped = list ? LNReadBoolGetter(list, "isGrouped", NO) : NO;
+    if (!grouped) return 0;
+    NSNumber *cellDepth = entry.cell ? objc_getAssociatedObject(entry.cell, LNNativeStackDepthKey) : nil;
+    NSNumber *dimDepth = entry.shortLook ? objc_getAssociatedObject(entry.shortLook, LNDimmingStackDepthKey) : nil;
+    NSUInteger dCell = cellDepth ? MIN(cellDepth.unsignedIntegerValue, (NSUInteger)2) : 0;
+    NSUInteger dDim = dimDepth ? MIN(dimDepth.unsignedIntegerValue, (NSUInteger)2) : 0;
+    return MAX(dCell, dDim);
+}
+
+static void LNApplyDepthToEntry(LNStackRegistration *entry, LNGlassPlatterView *overlay, NSUInteger depth) {
+    if (!entry || !overlay) return;
+    NSUInteger clamped = MIN(depth, (NSUInteger)2);
+    overlay.notificationStackDepth = clamped;
+    LNApplyRearStackContent(entry, overlay, clamped);
+}
+
+static void LNSyncOverlaysForCellOrShortLook(UIView *targetView) {
+    if (!targetView || !LNOwnedOverlays) return;
+    for (LNGlassPlatterView *overlay in LNOwnedOverlays.allObjects) {
+        LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
+        if (!entry) continue;
+        if (entry.cell == targetView || entry.shortLook == targetView) {
+            NSUInteger depth = LNResolvedNativeDepthForEntry(entry);
+            LNApplyDepthToEntry(entry, overlay, depth);
+        }
+    }
+}
 
 static UIView *LNAncestorWithClass(UIView *view, NSString *name) {
     const char *target = name.UTF8String;
@@ -308,6 +568,25 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
     state.refreshPending = NO;
     if (!state.cards.count) return;
     NSArray<LNGlassPlatterView *> *cards = state.cards.allObjects;
+    BOOL grouped = LNReadBoolGetter(list, "isGrouped", NO);
+    if (!grouped) {
+        // Expanded / ungrouped list: O(N) immediate reset, zero convertRect overhead.
+        for (LNGlassPlatterView *overlay in cards) {
+            LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
+            if (entry) LNApplyDepthToEntry(entry, overlay, 0);
+            else overlay.notificationStackDepth = 0;
+        }
+        return;
+    }
+    if (state.hasNativeStack) {
+        // Native iOS 17.2 _layoutGroupedViewForGroupingLayout / configureStackDimmingForTransform
+        // already reports exact stack depths without O(N^2) geometry scans.
+        for (LNGlassPlatterView *overlay in cards) {
+            LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
+            if (entry) LNApplyDepthToEntry(entry, overlay, LNResolvedNativeDepthForEntry(entry));
+        }
+        return;
+    }
     UIWindow *window = list.window;
     CGRect visibleBounds = window ? CGRectIntersection(list.bounds, [window convertRect:window.bounds toView:list]) : CGRectNull;
     enum { kMaxVisibleStackCards = 32 };
@@ -361,18 +640,19 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
     }
 
     for (NSUInteger rear = 0; rear < count; ++rear) {
-        NSUInteger depth = 0;
-        UIView *firstCoveringCell = nil;
-        for (NSUInteger front = 0; front < count; ++front) {
-            UIView *frontCell = visibleCells[front];
-            if (frontCell == visibleCells[rear] || frontCell == firstCoveringCell) continue;
-            if (!LNStackCoversRear(visibleRects[front], visibleRects[rear]) ||
-                !LNStackCellDrawsAbove(frontCell, visibleCells[rear], list)) continue;
-            firstCoveringCell = frontCell;
-            if (++depth == 2) break;
+        NSUInteger depth = LNResolvedNativeDepthForEntry(visibleEntries[rear]);
+        if (depth == 0) {
+            UIView *firstCoveringCell = nil;
+            for (NSUInteger front = 0; front < count; ++front) {
+                UIView *frontCell = visibleCells[front];
+                if (frontCell == visibleCells[rear] || frontCell == firstCoveringCell) continue;
+                if (!LNStackCoversRear(visibleRects[front], visibleRects[rear]) ||
+                    !LNStackCellDrawsAbove(frontCell, visibleCells[rear], list)) continue;
+                firstCoveringCell = frontCell;
+                if (++depth == 2) break;
+            }
         }
-        visibleOverlays[rear].notificationStackDepth = depth;
-        LNApplyRearStackContent(visibleEntries[rear], visibleOverlays[rear], depth);
+        LNApplyDepthToEntry(visibleEntries[rear], visibleOverlays[rear], depth);
     }
 }
 
@@ -396,8 +676,9 @@ static void LNUntrackStackOverlay(LNGlassPlatterView *overlay) {
     LNStackListState *state = list ? objc_getAssociatedObject(list, LNStackListStateKey) : nil;
     [state.cards removeObject:overlay];
     objc_setAssociatedObject(overlay, LNStackRegistrationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    overlay.viewportCulled = NO;
     overlay.notificationStackDepth = 0;
-    if (list) LNScheduleStackRefresh(list);
+    if (list && LNReadBoolGetter(list, "isGrouped", NO)) LNScheduleStackRefresh(list);
 }
 
 static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatterView *overlay) {
@@ -419,7 +700,14 @@ static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatte
     LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
     if (entry && entry.list == list && entry.cell == cell && entry.material == material &&
         entry.platter == platter && entry.shortLook == shortLook) {
-        LNScheduleStackRefresh(list);
+        LNStackListState *existingState = objc_getAssociatedObject(list, LNStackListStateKey);
+        if (existingState && existingState.hasNativeStack) {
+            LNApplyDepthToEntry(entry, overlay, LNResolvedNativeDepthForEntry(entry));
+        } else if (LNReadBoolGetter(list, "isGrouped", NO)) {
+            LNScheduleStackRefresh(list);
+        } else if (overlay.notificationStackDepth != 0 || entry.contentDimmed) {
+            LNApplyDepthToEntry(entry, overlay, 0);
+        }
         return;
     }
     if (entry) LNUntrackStackOverlay(overlay);
@@ -437,13 +725,120 @@ static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatte
     entry.material = material;
     objc_setAssociatedObject(overlay, LNStackRegistrationKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [state.cards addObject:overlay];
-    LNScheduleStackRefresh(list);
+    if (state.hasNativeStack) {
+        LNApplyDepthToEntry(entry, overlay, LNResolvedNativeDepthForEntry(entry));
+    } else if (LNReadBoolGetter(list, "isGrouped", NO)) {
+        LNScheduleStackRefresh(list);
+    }
+    LNScheduleViewportCulling();
 }
 
 static void LNStackListLayout(id self, SEL cmd) {
     if (LNOrigStackListLayout) ((void (*)(id, SEL))LNOrigStackListLayout)(self, cmd);
     if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
-    LNScheduleStackRefresh((UIView *)self);
+    UIView *list = (UIView *)self;
+    LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
+    if (state && state.cards.count && !state.hasNativeStack && LNReadBoolGetter(list, "isGrouped", NO)) {
+        LNScheduleStackRefresh(list);
+    }
+    if ([list isKindOfClass:UIScrollView.class]) {
+        UIScrollView *sv = (UIScrollView *)list;
+        CGPoint offset = sv.contentOffset;
+        CGSize size = sv.bounds.size;
+        if (!state) {
+            state = [LNStackListState new];
+            state.cards = [NSHashTable weakObjectsHashTable];
+            objc_setAssociatedObject(list, LNStackListStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        BOOL moved = !state.hasViewportSample ||
+                     fabs(offset.y - state.lastViewportOffset.y) >= 24.0 ||
+                     fabs(offset.x - state.lastViewportOffset.x) >= 24.0 ||
+                     fabs(size.width - state.lastViewportSize.width) >= 1.0 ||
+                     fabs(size.height - state.lastViewportSize.height) >= 1.0;
+        if (moved) {
+            state.lastViewportOffset = offset;
+            state.lastViewportSize = size;
+            state.hasViewportSample = YES;
+            LNScheduleViewportCulling();
+        }
+    }
+}
+
+static void LNStackListSetGroupedHook(id self, SEL cmd, BOOL grouped) {
+    if (LNOrigStackListSetGrouped) ((void (*)(id, SEL, BOOL))LNOrigStackListSetGrouped)(self, cmd, grouped);
+    if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
+    UIView *list = (UIView *)self;
+    LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
+    if (!state || !state.cards.count) return;
+    if (!grouped) {
+        for (LNGlassPlatterView *overlay in state.cards.allObjects) {
+            LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
+            if (entry.cell) objc_setAssociatedObject(entry.cell, LNNativeStackDepthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (entry.shortLook) objc_setAssociatedObject(entry.shortLook, LNDimmingStackDepthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            LNApplyDepthToEntry(entry, overlay, 0);
+        }
+    } else {
+        LNScheduleStackRefresh(list);
+    }
+}
+
+static void LNStackListLayoutGroupedHook(id self, SEL cmd, id view, NSUInteger index,
+                                         BOOL isExisting, double leadingHeight) {
+    if (LNOrigStackListLayoutGrouped) {
+        ((void (*)(id, SEL, id, NSUInteger, BOOL, double))LNOrigStackListLayoutGrouped)(
+            self, cmd, view, index, isExisting, leadingHeight);
+    }
+    if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
+    UIView *list = (UIView *)self;
+    if (![view isKindOfClass:UIView.class]) return;
+    LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
+    if (!state) {
+        state = [LNStackListState new];
+        state.cards = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(list, LNStackListStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    state.hasNativeStack = YES;
+    BOOL grouped = LNReadBoolGetter(list, "isGrouped", YES);
+    NSUInteger depth = grouped ? MIN(index, (NSUInteger)2) : 0;
+    objc_setAssociatedObject(view, LNNativeStackDepthKey, @(depth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LNSyncOverlaysForCellOrShortLook((UIView *)view);
+}
+
+static void LNShortLookDimmingHook(id self, SEL cmd, CGAffineTransform transform) {
+    if (LNOrigShortLookDimming) {
+        ((void (*)(id, SEL, CGAffineTransform))LNOrigShortLookDimming)(self, cmd, transform);
+    }
+    if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
+    UIView *shortLook = (UIView *)self;
+    NSUInteger depth = 0;
+    if (!CGAffineTransformIsIdentity(transform)) {
+        double scale = hypot(transform.a, transform.b);
+        if (scale < 0.995) depth = (scale < 0.90) ? 2 : 1;
+    }
+    NSNumber *prev = objc_getAssociatedObject(shortLook, LNDimmingStackDepthKey);
+    if (prev && prev.unsignedIntegerValue == depth) return;
+    objc_setAssociatedObject(shortLook, LNDimmingStackDepthKey, @(depth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LNSyncOverlaysForCellOrShortLook(shortLook);
+}
+
+static void LNGroupListSetLegibilityHook(id self, SEL cmd, id settings) {
+    if (LNOrigGroupListSetLegibility) ((void (*)(id, SEL, id))LNOrigGroupListSetLegibility)(self, cmd, settings);
+    if (settings) LNUpdateWallpaperLegibilityFromSettings(settings);
+}
+
+static void LNCoalescingSetLegibilityHook(id self, SEL cmd, id settings) {
+    if (LNOrigCoalescingSetLegibility) ((void (*)(id, SEL, id))LNOrigCoalescingSetLegibility)(self, cmd, settings);
+    if (settings) LNUpdateWallpaperLegibilityFromSettings(settings);
+}
+
+static void LNSectionHeaderAdjustLegibilityHook(id self, SEL cmd, id settings) {
+    if (LNOrigSectionHeaderAdjustLegibility) ((void (*)(id, SEL, id))LNOrigSectionHeaderAdjustLegibility)(self, cmd, settings);
+    if (settings) LNUpdateWallpaperLegibilityFromSettings(settings);
+}
+
+static void LNStructuredListAdjustLegibilityHook(id self, SEL cmd, id settings) {
+    if (LNOrigStructuredListAdjustLegibility) ((void (*)(id, SEL, id))LNOrigStructuredListAdjustLegibility)(self, cmd, settings);
+    if (settings) LNUpdateWallpaperLegibilityFromSettings(settings);
 }
 
 static void LNRestoreMaterial(UIView *material) {
@@ -455,6 +850,8 @@ static void LNRestoreMaterial(UIView *material) {
         [overlay removeFromSuperview];
         [LNOwnedOverlays removeObject:overlay];
     }
+    LNRestoreContrastForMaterial(material);
+    LNSetMaterialBackdropPaused(material, NO);
     if (originalHidden && material.hidden) material.hidden = originalHidden.boolValue;
     [LNOwnedMaterials removeObject:material];
     objc_setAssociatedObject(material, LNOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -502,6 +899,8 @@ static void LNUpdateMaterial(UIView *material) {
                 if (radius <= 0) radius = MIN(frame.size.width, frame.size.height) * 0.24;
                 if (!CGRectEqualToRect(overlay.frame, frame)) overlay.frame = frame;
                 if (fabs(overlay.glassCornerRadius - radius) > 0.01) overlay.glassCornerRadius = radius;
+                LNSetMaterialBackdropPaused(material, YES);
+                LNApplyContrastForMaterial(material, host);
                 [overlay ln_refreshGeometry];
                 LNTrackStackOverlay(material, host, overlay);
                 return;
@@ -535,6 +934,8 @@ static void LNUpdateMaterial(UIView *material) {
     if (overlay != nil && overlay.superview == parent && material.hidden &&
         currentOverlayIndex == overlayIndex && CGRectEqualToRect(overlay.frame, overlayFrame) &&
         fabs(overlay.glassCornerRadius - radius) < 0.01) {
+        LNSetMaterialBackdropPaused(material, YES);
+        LNApplyContrastForMaterial(material, platterHost);
         [overlay ln_refreshGeometry];
         LNTrackStackOverlay(material, platterHost, overlay);
         return;
@@ -563,6 +964,8 @@ static void LNUpdateMaterial(UIView *material) {
     if (!CGRectEqualToRect(overlay.frame, overlayFrame)) overlay.frame = overlayFrame;
     if (fabs(overlay.glassCornerRadius - radius) > 0.01) overlay.glassCornerRadius = radius;
     if (!material.hidden) material.hidden = YES;
+    LNSetMaterialBackdropPaused(material, YES);
+    LNApplyContrastForMaterial(material, platterHost);
     [overlay ln_refreshGeometry];
     LNTrackStackOverlay(material, platterHost, overlay);
     objc_setAssociatedObject(material, LNInstallingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -728,6 +1131,92 @@ static BOOL LNInstallMethod(Class cls, SEL selector, IMP replacement, IMP *origi
     return *original != NULL && *original != replacement;
 }
 
+static BOOL LNInstallOneArgObjectMethod(Class cls, SEL selector, IMP replacement, IMP *original) {
+    if (!cls) return NO;
+    if (*original) return *original != replacement;
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return NO;
+    char result[8] = {0}, receiver[8] = {0}, action[8] = {0}, arg[8] = {0};
+    method_getReturnType(method, result, sizeof(result));
+    method_getArgumentType(method, 0, receiver, sizeof(receiver));
+    method_getArgumentType(method, 1, action, sizeof(action));
+    method_getArgumentType(method, 2, arg, sizeof(arg));
+    if (strcmp(result, "v") || strcmp(receiver, "@") || strcmp(action, ":") || arg[0] != '@') return NO;
+    const char *types = method_getTypeEncoding(method);
+    IMP prior = method_getImplementation(method);
+    if (!types || !prior || prior == replacement) return NO;
+    *original = prior;
+    if (!class_addMethod(cls, selector, replacement, types))
+        *original = method_setImplementation(class_getInstanceMethod(cls, selector), replacement);
+    return *original != NULL && *original != replacement;
+}
+
+static BOOL LNInstallOneArgBoolMethod(Class cls, SEL selector, IMP replacement, IMP *original) {
+    if (!cls) return NO;
+    if (*original) return *original != replacement;
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return NO;
+    char result[8] = {0}, receiver[8] = {0}, action[8] = {0}, arg[8] = {0};
+    method_getReturnType(method, result, sizeof(result));
+    method_getArgumentType(method, 0, receiver, sizeof(receiver));
+    method_getArgumentType(method, 1, action, sizeof(action));
+    method_getArgumentType(method, 2, arg, sizeof(arg));
+    if (strcmp(result, "v") || strcmp(receiver, "@") || strcmp(action, ":") ||
+        (arg[0] != 'B' && arg[0] != 'c')) return NO;
+    const char *types = method_getTypeEncoding(method);
+    IMP prior = method_getImplementation(method);
+    if (!types || !prior || prior == replacement) return NO;
+    *original = prior;
+    if (!class_addMethod(cls, selector, replacement, types))
+        *original = method_setImplementation(class_getInstanceMethod(cls, selector), replacement);
+    return *original != NULL && *original != replacement;
+}
+
+static BOOL LNInstallTransformMethod(Class cls, SEL selector, IMP replacement, IMP *original) {
+    if (!cls) return NO;
+    if (*original) return *original != replacement;
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return NO;
+    char result[8] = {0}, receiver[8] = {0}, action[8] = {0}, arg[64] = {0};
+    method_getReturnType(method, result, sizeof(result));
+    method_getArgumentType(method, 0, receiver, sizeof(receiver));
+    method_getArgumentType(method, 1, action, sizeof(action));
+    method_getArgumentType(method, 2, arg, sizeof(arg));
+    if (strcmp(result, "v") || strcmp(receiver, "@") || strcmp(action, ":") ||
+        strncmp(arg, "{CGAffineTransform", 18) != 0) return NO;
+    const char *types = method_getTypeEncoding(method);
+    IMP prior = method_getImplementation(method);
+    if (!types || !prior || prior == replacement) return NO;
+    *original = prior;
+    if (!class_addMethod(cls, selector, replacement, types))
+        *original = method_setImplementation(class_getInstanceMethod(cls, selector), replacement);
+    return *original != NULL && *original != replacement;
+}
+
+static BOOL LNInstallLayoutGroupedMethod(Class cls, SEL selector, IMP replacement, IMP *original) {
+    if (!cls) return NO;
+    if (*original) return *original != replacement;
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 6) return NO;
+    char result[8] = {0}, a0[8] = {0}, a1[8] = {0}, a2[8] = {0}, a3[8] = {0}, a4[8] = {0}, a5[8] = {0};
+    method_getReturnType(method, result, sizeof(result));
+    method_getArgumentType(method, 0, a0, sizeof(a0));
+    method_getArgumentType(method, 1, a1, sizeof(a1));
+    method_getArgumentType(method, 2, a2, sizeof(a2));
+    method_getArgumentType(method, 3, a3, sizeof(a3));
+    method_getArgumentType(method, 4, a4, sizeof(a4));
+    method_getArgumentType(method, 5, a5, sizeof(a5));
+    if (strcmp(result, "v") || a0[0] != '@' || a1[0] != ':' || a2[0] != '@' ||
+        (a3[0] != 'Q' && a3[0] != 'L') || (a4[0] != 'B' && a4[0] != 'c') || a5[0] != 'd') return NO;
+    const char *types = method_getTypeEncoding(method);
+    IMP prior = method_getImplementation(method);
+    if (!types || !prior || prior == replacement) return NO;
+    *original = prior;
+    if (!class_addMethod(cls, selector, replacement, types))
+        *original = method_setImplementation(class_getInstanceMethod(cls, selector), replacement);
+    return *original != NULL && *original != replacement;
+}
+
 static void LNRestoreAllMaterials(void) {
     if (!NSThread.isMainThread) {
         dispatch_async(dispatch_get_main_queue(), ^{ LNRestoreAllMaterials(); });
@@ -736,6 +1225,7 @@ static void LNRestoreAllMaterials(void) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (UIView *material in LNOwnedMaterials.allObjects) LNRestoreMaterial(material);
+    for (UIView *host in LNContrastHosts.allObjects) LNRestoreWallpaperContrastForView(host);
     for (LNGlassPlatterView *overlay in LNOwnedOverlays.allObjects) {
         LNUntrackStackOverlay(overlay);
         [overlay ln_deactivate];
@@ -743,6 +1233,7 @@ static void LNRestoreAllMaterials(void) {
     }
     [LNOwnedMaterials removeAllObjects];
     [LNOwnedOverlays removeAllObjects];
+    [LNContrastHosts removeAllObjects];
     [CATransaction commit];
 }
 
@@ -829,7 +1320,36 @@ static void LNInstallAvailableHooks(unsigned retries) {
     if (listClass && [listClass isSubclassOfClass:UIView.class]) {
         LNStackListClass = listClass;
         LNInstallMethod(listClass, @selector(layoutSubviews), (IMP)LNStackListLayout, &LNOrigStackListLayout);
+        LNInstallOneArgBoolMethod(listClass, sel_registerName("setGrouped:"), (IMP)LNStackListSetGroupedHook, &LNOrigStackListSetGrouped);
+        LNInstallLayoutGroupedMethod(listClass,
+                                     sel_registerName("_layoutGroupedViewForGroupingLayout:atIndex:isExistingView:leadingViewHeight:"),
+                                     (IMP)LNStackListLayoutGroupedHook, &LNOrigStackListLayoutGrouped);
     } else if (!listClass) missing = YES;
+    Class shortLookClass = objc_lookUpClass("NCNotificationShortLookView");
+    if (shortLookClass && [shortLookClass isSubclassOfClass:UIView.class]) {
+        LNInstallTransformMethod(shortLookClass, sel_registerName("configureStackDimmingForTransform:"),
+                                 (IMP)LNShortLookDimmingHook, &LNOrigShortLookDimming);
+    } else if (!shortLookClass) missing = YES;
+    Class groupListClass = objc_lookUpClass("NCNotificationGroupList");
+    if (groupListClass) {
+        LNInstallOneArgObjectMethod(groupListClass, sel_registerName("setLegibilitySettings:"),
+                                    (IMP)LNGroupListSetLegibilityHook, &LNOrigGroupListSetLegibility);
+    }
+    Class coalescingClass = objc_lookUpClass("NCNotificationListCoalescingControlsView");
+    if (coalescingClass) {
+        LNInstallOneArgObjectMethod(coalescingClass, sel_registerName("setLegibilitySettings:"),
+                                    (IMP)LNCoalescingSetLegibilityHook, &LNOrigCoalescingSetLegibility);
+    }
+    Class sectionHeaderClass = objc_lookUpClass("NCNotificationListSectionHeaderView");
+    if (sectionHeaderClass) {
+        LNInstallOneArgObjectMethod(sectionHeaderClass, sel_registerName("adjustForLegibilitySettingsChange:"),
+                                    (IMP)LNSectionHeaderAdjustLegibilityHook, &LNOrigSectionHeaderAdjustLegibility);
+    }
+    Class structuredListClass = objc_lookUpClass("NCNotificationStructuredListViewController");
+    if (structuredListClass) {
+        LNInstallOneArgObjectMethod(structuredListClass, sel_registerName("adjustForLegibilitySettingsChange:"),
+                                    (IMP)LNStructuredListAdjustLegibilityHook, &LNOrigStructuredListAdjustLegibility);
+    }
     if (missing && retries) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             LNInstallAvailableHooks(retries - 1);
@@ -856,6 +1376,7 @@ __attribute__((constructor)) static void LNInit(void) {
             static dispatch_once_t once;
             dispatch_once(&once, ^{
                 LNRegisterBackboardStateChangeCallback(^{ LNOnBackboardStateChanged(); });
+                LNRegisterLegibilityChangeCallback(^{ LNOnWallpaperLegibilityChanged(); });
                 dispatch_async(dispatch_get_main_queue(), ^{
                     LNInstallActionGlassHooks();
                     LNInstallAvailableHooks(12);

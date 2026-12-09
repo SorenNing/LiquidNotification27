@@ -40,6 +40,9 @@ static int LNReadyToken = -1;
 static BOOL LNReadyChecked = NO;
 static uint64_t LNReadyCachedValue = LN_NOTIF_READY_OFF;
 static NSMutableArray<dispatch_block_t> *LNStateCallbacks = nil;
+static NSMutableArray<dispatch_block_t> *LNLegibilityCallbacks = nil;
+static NSInteger LNWallpaperLegibilityCached = 0;
+static const void *LNOrigOverrideStyleKey = &LNOrigOverrideStyleKey;
 static NSHashTable<LNGlassPlatterView *> *LNLiveViews = nil;
 
 // Forward declarations for all static helpers
@@ -75,6 +78,7 @@ static void LNPrefsChangedDarwinCallback(CFNotificationCenterRef center, void *o
                                          CFStringRef name, const void *object,
                                          CFDictionaryRef userInfo);
 static void LNEnsureBackboardObserver(void);
+static NSInteger LNParseLegibilitySettings(id settings);
 
 static Class LNBackdropLayerClass(void) {
     static Class cls;
@@ -495,6 +499,7 @@ static void LNEnsureBackboardObserver(void) {
     dispatch_once(&once, ^{
         LNLiveViews = [NSHashTable weakObjectsHashTable];
         LNStateCallbacks = [NSMutableArray array];
+        LNLegibilityCallbacks = [NSMutableArray array];
         LNFrontPrefs = LNNotificationLoadPrefs();
         LNFrontPrefsLoaded = YES;
         LNRefreshReadyStateFromNotify();
@@ -509,6 +514,179 @@ static void LNEnsureBackboardObserver(void) {
                                         CFSTR(LN_NOTIF_PREFS_CHANGED_NOTIFY), NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     });
+}
+
+static NSInteger LNParseLegibilitySettings(id settings) {
+    if (!settings) return 0;
+    Class cls = object_getClass(settings);
+    if (!cls) return 0;
+    // Primary check: _UILegibilitySettings.primaryColor luminance directly tells us whether
+    // iOS draws white foreground (dark wallpaper -> 1) or black foreground (light wallpaper -> 2).
+    SEL colorSel = @selector(primaryColor);
+    Method colorMethod = class_getInstanceMethod(cls, colorSel);
+    if (colorMethod && method_getNumberOfArguments(colorMethod) == 2) {
+        char ret[16] = {0};
+        method_getReturnType(colorMethod, ret, sizeof(ret));
+        if (ret[0] == '@') {
+            id colorObj = ((id (*)(id, SEL))objc_msgSend)(settings, colorSel);
+            if ([colorObj isKindOfClass:UIColor.class]) {
+                UIColor *color = (UIColor *)colorObj;
+                CGFloat r = 0, g = 0, b = 0, w = 0, a = 0;
+                CGFloat lum = -1.0;
+                if ([color getRed:&r green:&g blue:&b alpha:&a]) {
+                    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                } else if ([color getWhite:&w alpha:&a]) {
+                    lum = w;
+                }
+                if (lum >= 0.0) {
+                    if (lum > 0.55) return 1;
+                    if (lum < 0.45) return 2;
+                }
+            }
+        }
+    }
+    // Fallback check: _UILegibilitySettings.style (1 = lightContent/white, 2 = darkContent/black).
+    SEL styleSel = @selector(style);
+    Method styleMethod = class_getInstanceMethod(cls, styleSel);
+    if (styleMethod && method_getNumberOfArguments(styleMethod) == 2) {
+        char ret[16] = {0};
+        method_getReturnType(styleMethod, ret, sizeof(ret));
+        if (ret[0] == 'q' || ret[0] == 'l' || ret[0] == 'i') {
+            NSInteger s = ((NSInteger (*)(id, SEL))objc_msgSend)(settings, styleSel);
+            if (s == 1 || s == 2) return s;
+        }
+    }
+    return 0;
+}
+
+NSInteger LNWallpaperLegibilityStyle(void) {
+    return LNWallpaperLegibilityCached;
+}
+
+BOOL LNUpdateWallpaperLegibilityFromSettings(id legibilitySettings) {
+    NSInteger parsed = LNParseLegibilitySettings(legibilitySettings);
+    if (parsed == 0 || parsed == LNWallpaperLegibilityCached) return NO;
+    LNWallpaperLegibilityCached = parsed;
+    LNEnsureBackboardObserver();
+    dispatch_block_t notifyBlock = ^{
+        NSArray<dispatch_block_t> *callbacks = [LNLegibilityCallbacks copy];
+        for (dispatch_block_t cb in callbacks) cb();
+    };
+    if (NSThread.isMainThread) notifyBlock();
+    else dispatch_async(dispatch_get_main_queue(), notifyBlock);
+    return YES;
+}
+
+void LNRegisterLegibilityChangeCallback(dispatch_block_t callback) {
+    if (!callback) return;
+    LNEnsureBackboardObserver();
+    if (NSThread.isMainThread) {
+        [LNLegibilityCallbacks addObject:[callback copy]];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [LNLegibilityCallbacks addObject:[callback copy]];
+        });
+    }
+}
+
+static const void *LNSyncedVisualStyleKey = &LNSyncedVisualStyleKey;
+
+static void LNSyncVisualStylingForView(UIView *view, UIUserInterfaceStyle style) {
+    if (!view || style == UIUserInterfaceStyleUnspecified) return;
+    NSNumber *synced = objc_getAssociatedObject(view, LNSyncedVisualStyleKey);
+    if (synced && synced.integerValue == (NSInteger)style) return;
+    objc_setAssociatedObject(view, LNSyncedVisualStyleKey, @((NSInteger)style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    static Class providerCls = Nil;
+    static SEL providerSel = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        providerCls = objc_lookUpClass("MTVisualStylingProvider");
+        providerSel = sel_registerName("_visualStylingProviderForRecipe:category:andUserInterfaceStyle:");
+    });
+    if (!providerCls || !providerSel || ![providerCls respondsToSelector:providerSel]) return;
+
+    // Resolve NCNotificationShortLookView.notificationContentView when available.
+    UIView *content = nil;
+    SEL contentSel = sel_registerName("notificationContentView");
+    if ([view respondsToSelector:contentSel]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(view, contentSel);
+        if ([obj isKindOfClass:UIView.class]) content = (UIView *)obj;
+    }
+    SEL setProvSel = sel_registerName("setVisualStylingProvider:forCategory:");
+    SEL catsSel = sel_registerName("requiredVisualStyleCategories");
+    if (content && [content respondsToSelector:setProvSel]) {
+        long long recipe = 1;
+        SEL recipeSel = sel_registerName("materialRecipe");
+        if ([view respondsToSelector:recipeSel]) {
+            long long r = ((long long (*)(id, SEL))objc_msgSend)(view, recipeSel);
+            if (r > 0) recipe = r;
+        }
+        NSArray<NSNumber *> *cats = nil;
+        if ([content respondsToSelector:catsSel]) {
+            id c = ((id (*)(id, SEL))objc_msgSend)(content, catsSel);
+            if ([c isKindOfClass:NSArray.class]) cats = (NSArray<NSNumber *> *)c;
+        }
+        if (!cats.count) cats = @[@1];
+        for (NSNumber *cat in cats) {
+            long long catVal = cat.longLongValue;
+            id provider = ((id (*)(id, SEL, long long, long long, long long))objc_msgSend)(
+                providerCls, providerSel, recipe, catVal, (long long)style);
+            if (provider) {
+                ((void (*)(id, SEL, id, long long))objc_msgSend)(content, setProvSel, provider, catVal);
+            }
+        }
+    }
+    SEL updateToggleSel = sel_registerName("_updateTitleLabelVisualStyling");
+    if ([view respondsToSelector:updateToggleSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(view, updateToggleSel);
+    }
+}
+
+void LNApplyWallpaperContrastToView(UIView *view, BOOL allowDarkOverride) {
+    if (!view || !NSThread.isMainThread) return;
+    UIUserInterfaceStyle systemStyle = view.window
+        ? view.window.traitCollection.userInterfaceStyle
+        : UIScreen.mainScreen.traitCollection.userInterfaceStyle;
+    UIUserInterfaceStyle desiredOverride = UIUserInterfaceStyleUnspecified;
+    if (allowDarkOverride) {
+        if (LNWallpaperLegibilityCached == 1 && systemStyle != UIUserInterfaceStyleDark) {
+            desiredOverride = UIUserInterfaceStyleDark;
+        } else if (LNWallpaperLegibilityCached == 2 && systemStyle == UIUserInterfaceStyleDark) {
+            desiredOverride = UIUserInterfaceStyleLight;
+        }
+    }
+    if (desiredOverride != UIUserInterfaceStyleUnspecified) {
+        if (!objc_getAssociatedObject(view, LNOrigOverrideStyleKey)) {
+            objc_setAssociatedObject(view, LNOrigOverrideStyleKey,
+                                     @(view.overrideUserInterfaceStyle),
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        BOOL changed = (view.overrideUserInterfaceStyle != desiredOverride);
+        if (changed) {
+            view.overrideUserInterfaceStyle = desiredOverride;
+        }
+        LNSyncVisualStylingForView(view, desiredOverride);
+    } else {
+        LNRestoreWallpaperContrastForView(view);
+    }
+}
+
+void LNRestoreWallpaperContrastForView(UIView *view) {
+    if (!view || !NSThread.isMainThread) return;
+    NSNumber *orig = objc_getAssociatedObject(view, LNOrigOverrideStyleKey);
+    if (!orig) return;
+    UIUserInterfaceStyle target = (UIUserInterfaceStyle)orig.integerValue;
+    objc_setAssociatedObject(view, LNOrigOverrideStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, LNSyncedVisualStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (view.overrideUserInterfaceStyle != target) {
+        view.overrideUserInterfaceStyle = target;
+    }
+    UIUserInterfaceStyle effective = (target != UIUserInterfaceStyleUnspecified)
+        ? target
+        : (view.window ? view.window.traitCollection.userInterfaceStyle
+                       : UIScreen.mainScreen.traitCollection.userInterfaceStyle);
+    LNSyncVisualStylingForView(view, effective);
+    objc_setAssociatedObject(view, LNSyncedVisualStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 uint64_t LNBackboardReadyState(void) {
@@ -542,6 +720,10 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 @property(nonatomic, strong) LNGlassBinding *binding;
 @property(nonatomic) CGRect lastShadowBounds;
 @property(nonatomic) CGFloat lastShadowRadius;
+@property(nonatomic) CGRect lastRearBounds;
+@property(nonatomic) CGFloat lastRearRadius;
+@property(nonatomic) BOOL lastRearIsDark;
+@property(nonatomic) NSUInteger lastRearDepth;
 @end
 
 @implementation LNGlassPlatterView
@@ -575,6 +757,8 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 
         _lastShadowBounds = CGRectNull;
         _lastShadowRadius = -1.0;
+        _lastRearBounds = CGRectNull;
+        _lastRearRadius = -1.0;
 
         [LNLiveViews addObject:self];
     }
@@ -618,6 +802,13 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 }
 
 - (void)ln_updateRearStackAppearanceWithBounds:(CGRect)bounds radius:(CGFloat)radius isDark:(BOOL)isDark {
+    if (_rearStackLayer && !_rearStackLayer.hidden &&
+        CGRectEqualToRect(_lastRearBounds, bounds) &&
+        fabs(_lastRearRadius - radius) <= 0.001 &&
+        _lastRearIsDark == isDark &&
+        _lastRearDepth == _notificationStackDepth) {
+        return;
+    }
     if (!_rearStackLayer) {
         _rearStackLayer = [CALayer layer];
         _rearStackLayer.cornerCurve = kCACornerCurveContinuous;
@@ -626,12 +817,13 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
         [self.layer addSublayer:_rearStackLayer];
     }
     BOOL deep = (_notificationStackDepth >= 2);
+    // Clean, subtle translucent rear-card tint (zero CABackdropLayer / zero double-refraction).
     UIColor *fill = isDark
-        ? [UIColor colorWithRed:0.11 green:0.12 blue:0.14 alpha:(deep ? 0.36 : 0.50)]
-        : [UIColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:(deep ? 0.34 : 0.48)];
+        ? [UIColor colorWithRed:0.10 green:0.11 blue:0.13 alpha:(deep ? 0.22 : 0.30)]
+        : [UIColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:(deep ? 0.22 : 0.30)];
     UIColor *border = isDark
-        ? [UIColor colorWithWhite:1.0 alpha:(deep ? 0.12 : 0.20)]
-        : [UIColor colorWithWhite:1.0 alpha:(deep ? 0.24 : 0.38)];
+        ? [UIColor colorWithWhite:1.0 alpha:(deep ? 0.14 : 0.22)]
+        : [UIColor colorWithWhite:1.0 alpha:(deep ? 0.26 : 0.40)];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _rearStackLayer.hidden = NO;
@@ -640,6 +832,20 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     _rearStackLayer.backgroundColor = fill.CGColor;
     _rearStackLayer.borderColor = border.CGColor;
     [CATransaction commit];
+    _lastRearBounds = bounds;
+    _lastRearRadius = radius;
+    _lastRearIsDark = isDark;
+    _lastRearDepth = _notificationStackDepth;
+}
+
+- (void)setViewportCulled:(BOOL)viewportCulled {
+    if (_viewportCulled == viewportCulled) return;
+    _viewportCulled = viewportCulled;
+    if (viewportCulled) {
+        [self ln_deactivate];
+    } else {
+        [self ln_refreshGeometry];
+    }
 }
 
 - (void)setNotificationStackDepth:(NSUInteger)notificationStackDepth {
@@ -780,7 +986,9 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     CGRect bounds = self.bounds;
     CGFloat w = CGRectGetWidth(bounds);
     CGFloat h = CGRectGetHeight(bounds);
-    if (!ready || !self.window || self.hidden || self.alpha <= 0.01 ||
+    UIWindow *win = self.window;
+    if (!ready || !win || win.hidden || win.alpha <= 0.01 ||
+        self.hidden || self.alpha <= 0.01 || _viewportCulled ||
         !isfinite(w) || !isfinite(h) || w <= 2.0 || h <= 2.0) {
         [self ln_deactivate];
         return;

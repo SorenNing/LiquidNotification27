@@ -318,6 +318,7 @@ void LNTheseusComputeBlurSpec(float pixelsPerPoint,
                               float * _Nullable outCoarseSigmaPx);
 
 void LNTheseusComputeGaussianWeights(int32_t radius, float sigma, float *outWeights);
+int32_t LNTheseusComputeLinearBlurTaps(int32_t radius, float sigma, simd_float2 *outTaps);
 
 BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
                                            id<MTLLibrary> _Nullable explicitLibrary,
@@ -329,6 +330,18 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
                                            const LNNotificationGeometryState * _Nullable geometry,
                                            bool isDark,
                                            const LNNotificationPrefs * _Nullable prefs);
+
+BOOL LNTheseusRenderMappedWithPrefs(id<MTLDevice> device,
+                                    id<MTLLibrary> _Nullable explicitLibrary,
+                                    id<MTLCommandBuffer> commandBuffer,
+                                    id<MTLTexture> sourceTexture,
+                                    id<MTLTexture> destinationTexture,
+                                    NSUInteger origSrcW,
+                                    NSUInteger origSrcH,
+                                    const LNTheseusSurfaceMapping *mapping,
+                                    const LNNotificationGeometryState * _Nullable geometry,
+                                    bool isDark,
+                                    const LNNotificationPrefs * _Nullable prefs);
 
 BOOL LNTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                                            id<MTLLibrary> _Nullable explicitLibrary,

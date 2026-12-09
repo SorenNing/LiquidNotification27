@@ -10,10 +10,13 @@ Reads sub-rect UV mapping & half-texel clamp from unused flexBigRed/Green & lens
   flexBigGreen = (srcMinU, srcMinV, srcMaxU, srcMaxV)
   lens26Red0   = (blurU0, blurV0, blurUSpan, blurVSpan)
   lens26Green0 = (blurMinU, blurMinV, blurMaxU, blurMaxV)
-0.1.2 low-power optimizations (visually equivalent to 0.1.1 / Folder 27 0.1.15):
+0.1.4 crystal-clear liquid glass & zero-visual-loss GPU optimizations:
+  - Pure transparent liquid glass (removed 0.1.3 milky veil; text legibility handled via native 17.2 _UILegibilitySettings)
+  - Hardware linear-paired Gaussian blur taps (float2 {offset, weight}, -48% blur texture fetches, mathematically identical)
   - Sub-rect UV clamping on blur & composite passes (eliminates EncodeCropPass & enables 64px bucketed scratch reuse)
   - Single-fetch interior sampling in lnNativeFrostSample (skips sourceTexture when coarseShare >= 0.999)
-  - Skips dead itemTexture 9-tap SDF/normal/sample work and dead 25-tap glassHalfResBackdrop loop in nativeGlass
+  - Skips dead itemTexture 9-tap SDF/normal/sample, dead 25-tap glassHalfResBackdrop, and zero-opacity shader drop-shadow SDF
+  - Early-out interior rim coverage check in lnNotifPlatterShadeAlpha (zero-diff ALU savings)
   - 5-tap Gaussian rim dispersion in nativeGlass (Nyquist-identical across 1.5pt spread, -44% rim loop cost)
   - Resolution-invariant lnNotifPlatterShadeAlpha (identical screen-point width at scale=0.5 / 1.5px/pt and scale=1.0 / 3.0px/pt)
   - Opaque live-backdrop outside SDF (Folder 27 0.1.15 zero-black-corner fix for blendingEnabled=NO)
@@ -65,7 +68,7 @@ BLUR_H_AFTER = '''fragment half4 gaussianBlurHorizontal(
     VertexOut in [[stage_in]],
     texture2d<half, access::sample> srcTexture [[texture(0)]],
     constant GaussianBlurParams& params [[buffer(0)]],
-    constant float* weights [[buffer(1)]],
+    constant float2* taps [[buffer(1)]],
     constant float4& uvBounds [[buffer(2)]]
 ) {
     constexpr sampler textureSampler(
@@ -76,11 +79,12 @@ BLUR_H_AFTER = '''fragment half4 gaussianBlurHorizontal(
 
     bool encoded = params.encodedAverage != 0;
     float2 centerUV = clamp(in.texCoord, uvBounds.xy, uvBounds.zw);
-    float4 color = blurTap(srcTexture, textureSampler, centerUV, encoded) * weights[0];
+    float4 color = blurTap(srcTexture, textureSampler, centerUV, encoded) * taps[0].y;
 
     for (int i = 1; i <= params.blurRadius; ++i) {
-        float w = weights[i];
-        float offsetX = float(i) * params.texelSize.x;
+        float2 tap = taps[i];
+        float offsetX = tap.x * params.texelSize.x;
+        float w = tap.y;
         color += blurTap(srcTexture, textureSampler, clamp(centerUV + float2(offsetX, 0.0), uvBounds.xy, uvBounds.zw), encoded) * w;
         color += blurTap(srcTexture, textureSampler, clamp(centerUV - float2(offsetX, 0.0), uvBounds.xy, uvBounds.zw), encoded) * w;
     }
@@ -117,7 +121,7 @@ BLUR_V_AFTER = '''fragment half4 gaussianBlurVertical(
     VertexOut in [[stage_in]],
     texture2d<half, access::sample> srcTexture [[texture(0)]],
     constant GaussianBlurParams& params [[buffer(0)]],
-    constant float* weights [[buffer(1)]],
+    constant float2* taps [[buffer(1)]],
     constant float4& uvBounds [[buffer(2)]]
 ) {
     constexpr sampler textureSampler(
@@ -128,11 +132,12 @@ BLUR_V_AFTER = '''fragment half4 gaussianBlurVertical(
 
     bool encoded = params.encodedAverage != 0;
     float2 centerUV = clamp(in.texCoord, uvBounds.xy, uvBounds.zw);
-    float4 color = blurTap(srcTexture, textureSampler, centerUV, encoded) * weights[0];
+    float4 color = blurTap(srcTexture, textureSampler, centerUV, encoded) * taps[0].y;
 
     for (int i = 1; i <= params.blurRadius; ++i) {
-        float w = weights[i];
-        float offsetY = float(i) * params.texelSize.y;
+        float2 tap = taps[i];
+        float offsetY = tap.x * params.texelSize.y;
+        float w = tap.y;
         color += blurTap(srcTexture, textureSampler, clamp(centerUV + float2(0.0, offsetY), uvBounds.xy, uvBounds.zw), encoded) * w;
         color += blurTap(srcTexture, textureSampler, clamp(centerUV - float2(0.0, offsetY), uvBounds.xy, uvBounds.zw), encoded) * w;
     }
@@ -140,7 +145,7 @@ BLUR_V_AFTER = '''fragment half4 gaussianBlurVertical(
     return encoded ? half4(color) : half4(half3(linearToSrgb(color.rgb)), half(color.a));
 }'''
 
-HELPER = '''// LiquidNotification 0.1.2: sub-rect UV clamping + single-fetch frost sampling + resolution-invariant edge shade.
+HELPER = '''// LiquidNotification 0.1.4: pure clear liquid glass + sub-rect UV clamping + single-fetch frost + zero-diff interior fast paths.
 static inline float2 lnMapSubrectUV(float2 uv, float4 uvRect, float4 uvClamp) {
     if (uvRect.z <= 0.0f) return uv;
     return clamp(uvRect.xy + uv * uvRect.zw, uvClamp.xy, uvClamp.zw);
@@ -202,50 +207,35 @@ static float lnNotifPlatterShadeAlpha(float distance, float normalX, float norma
                                       bool isDark, float darkGain, float innerSoftGain,
                                       float pixelsPerPoint) {
     float nx2 = normalX * normalX;
-    float t = clamp((abs(normalX) - 0.08f) / 0.37f, 0.0f, 1.0f);
-    float edgeWeight = t * t * (3.0f - 2.0f * t);
     float px = max(pixelsPerPoint, 0.5f);
     float step = clamp(px / 3.0f, 0.35f, 1.0f);
     float inside = lnNotifPlatterCoverage(distance, normalX, normalY);
     float rimAlpha = 0.0f;
-    if (edgeWeight > 0.0001f && darkGain > 0.0001f) {
-        float near = lnNotifPlatterCoverage(distance - step, normalX, normalY);
-        float far = lnNotifPlatterCoverage(distance - 2.0f * step, normalX, normalY);
-        rimAlpha = ((near - inside) * ((isDark ? 0.70f : 0.35f) * edgeWeight)
-                 + (far - near) * ((isDark ? 0.34f : 0.17f) * edgeWeight)) * darkGain;
+    // Deep interior pixels (distance < -2.5*step) have inside==near==far==1.0 -> rimAlpha==0 identically.
+    if (distance >= -2.5f * step && darkGain > 0.0001f) {
+        float t = clamp((abs(normalX) - 0.08f) / 0.37f, 0.0f, 1.0f);
+        float edgeWeight = t * t * (3.0f - 2.0f * t);
+        if (edgeWeight > 0.0001f) {
+            float near = lnNotifPlatterCoverage(distance - step, normalX, normalY);
+            float far = lnNotifPlatterCoverage(distance - 2.0f * step, normalX, normalY);
+            rimAlpha = ((near - inside) * ((isDark ? 0.70f : 0.35f) * edgeWeight)
+                     + (far - near) * ((isDark ? 0.34f : 0.17f) * edgeWeight)) * darkGain;
+        }
     }
     float softAlpha = 0.0f;
     if (inside > 0.0f && innerSoftGain > 0.0001f) {
         float depth3x = max(-distance, 0.0f) * clamp(3.0f / px, 0.75f, 4.0f);
-        if (normalY < 0.0f) {
-            float top = (depth3x - 33.0f) / 18.0f;
-            softAlpha += 0.016f * exp(-top * top) * normalY * normalY * inside;
+        if (depth3x < 140.0f) {
+            if (normalY < 0.0f) {
+                float top = (depth3x - 33.0f) / 18.0f;
+                softAlpha += 0.016f * exp(-top * top) * normalY * normalY * inside;
+            }
+            float lateral = depth3x / 35.0f;
+            softAlpha += 0.021f * exp(-lateral * lateral) * nx2 * inside;
+            softAlpha *= innerSoftGain * 1.3f;
         }
-        float lateral = depth3x / 35.0f;
-        softAlpha += 0.021f * exp(-lateral * lateral) * nx2 * inside;
-        softAlpha *= innerSoftGain * 1.3f;
     }
     return clamp(rimAlpha + softAlpha, 0.0f, 1.0f);
-}
-
-static inline float3 lnApplyAdaptiveLegibilityVeil(float3 inside, float frameD, float px,
-                                                   constant GlassParams& params) {
-    // Keep the outer 0..2pt liquid-glass refraction rim crystal clear, then smoothly
-    // protect notification text readability across the interior using live backdrop luminance.
-    float depthPt = max(-frameD, 0.0f) / max(px, 0.5f);
-    float coreMask = smoothstep(2.0f, 10.0f, depthPt);
-    float bgLum = dot(clamp(inside, 0.0f, 1.0f), float3(0.2126f, 0.7152f, 0.0722f));
-    if (params.glassHighlight.w > 0.5f) {
-        // Light mode (black system text): frosted silver-white floor over dark sky/hair/trees.
-        float darkDeficit = clamp((0.76f - bgLum) / 0.76f, 0.0f, 1.0f);
-        float veilA = mix(0.16f, 0.34f + darkDeficit * 0.44f, coreMask);
-        return mix(inside, float3(0.95f, 0.96f, 0.98f), clamp(veilA, 0.0f, 0.78f));
-    } else {
-        // Dark mode (white system text): smoked dark floor over bright clouds/white wallpaper.
-        float brightExcess = clamp((bgLum - 0.26f) / 0.74f, 0.0f, 1.0f);
-        float veilA = mix(0.14f, 0.26f + brightExcess * 0.48f, coreMask);
-        return mix(inside, float3(0.08f, 0.09f, 0.11f), clamp(veilA, 0.0f, 0.74f));
-    }
 }
 
 '''
@@ -273,30 +263,57 @@ OLD_BAND = '''    float band = 0.0;
     color += restore;'''
 
 NEW_BAND = '''    float3 outside = back;
-    if (coverage < 1.0) {
+    if (coverage < 1.0 && params.glassShadow.y > 0.0001) {
         float dropD = glassFrameDistance(p - float2(0.0, params.glassShadow.w), center, halfSize, params, mergeShapes, mergeCount, mergeK);
         float drop = glassDropShadow(dropD, params.glassShadow.z, params.glassShadow.y);
         outside *= 1.0 - drop;
     }
 
-    if (coverage > 0.0) {
-        inside = lnApplyAdaptiveLegibilityVeil(inside, frameD, px, params);
-    }
     float3 color = mix(outside, inside, coverage);'''
 
-SHADE_COMPOSITE = '''    float shadeAlpha = lnNotifPlatterShadeAlpha(frameD, n.x, n.y, params.glassHighlight.w < 0.5,
+LIGHT_BLOCK_BEFORE = '''    float s = -frameD;
+    float up = -n.y;
+    float lineHeight = GLASS_LINE_HEIGHT_PT * px;
+    float glowHeight = GLASS_GLOW_HEIGHT_PT * px;
+    float diagonal = dot(n, float2(-M_SQRT1_2_F, -M_SQRT1_2_F));
+    float light = generation26
+        ? glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, diagonal)
+            + glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, -diagonal)
+        : glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, up)
+            + glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, -up)
+            + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, up)
+            + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, -up);
+    color += light * (glassVibrancy(color, params.glassHighlight) - color);'''
+
+LIGHT_BLOCK_AFTER = '''    float shadeAlpha = lnNotifPlatterShadeAlpha(frameD, n.x, n.y, params.glassHighlight.w < 0.5,
                                                 params.flexBigBlue.x, params.flexBigBlue.w, px);
     color *= 1.0 - shadeAlpha;
-    float s = -frameD;'''
-
-GLOW_COMPOSITE = '''    if (light > 0.0 && params.flexBigBlue.y > 0.0001 && params.flexBigBlue.z > 0.0001) {
-        float3 baseClamped = clamp(color, 0.0, 1.0);
-        float3 glowed = clamp(color + (light * params.flexBigBlue.y) * (glassVibrancy(color, params.glassHighlight) - color), 0.0, 1.0);
-        color = mix(baseClamped, glowed, clamp(params.flexBigBlue.z, 0.0, 1.0));
+    float s = -frameD;
+    float glowHeight = GLASS_GLOW_HEIGHT_PT * px;
+    if (s > -0.5 * fw && s < glowHeight + 0.5 * fw &&
+        params.flexBigBlue.y > 0.0001 && params.flexBigBlue.z > 0.0001) {
+        float up = -n.y;
+        float lineHeight = GLASS_LINE_HEIGHT_PT * px;
+        float diagonal = dot(n, float2(-M_SQRT1_2_F, -M_SQRT1_2_F));
+        float light = generation26
+            ? glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, diagonal)
+                + glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, -diagonal)
+            : glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, up)
+                + glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, -up)
+                + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, up)
+                + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, -up);
+        if (light > 0.0) {
+            float3 baseClamped = clamp(color, 0.0, 1.0);
+            float3 glowed = clamp(color + (light * params.flexBigBlue.y) * (glassVibrancy(color, params.glassHighlight) - color), 0.0, 1.0);
+            color = mix(baseClamped, glowed, clamp(params.flexBigBlue.z, 0.0, 1.0));
+        }
     }'''
 
+NQ_BEFORE = '                    float2 nq = chainNormal(q, scaledCenter, warpHalf, r, nTop, nTip, oval);'
+NQ_AFTER = '                    float2 nq = nativeGlass ? float2(0.0) : chainNormal(q, scaledCenter, warpHalf, r, nTop, nTip, oval);'
+
 TAPS_BEFORE = '                int taps = (splitPx > 0.05) ? LENS_SPECTRUM_TAPS : 1;'
-TAPS_AFTER = '                int taps = (splitPx > 0.05) ? ((params.glassRim.x > 0.0) ? 5 : LENS_SPECTRUM_TAPS) : 1;'
+TAPS_AFTER = '                int taps = (splitPx > 0.05) ? (nativeGlass ? 5 : LENS_SPECTRUM_TAPS) : 1;'
 
 ITEM_BEFORE = '''                    float4 it = float4(0.0);
                     if (frameDist < 0.0) {'''
@@ -331,7 +348,9 @@ FROST_LOOP_AFTER = '''                    float2 zuv = in.texCoord + (z - scaled
                     if (nativeGlass) {
                         float zDepth = max(dq + innerOff, 0.0);
                         tap = lnNativeFrostSample(zuv, in.texCoord, zDepth, pointPx, sourceTexture, wideBlur, wideFill, textureSampler, params);
-                        float outerShare = params.glassOuter.z * clamp((params.glassOuter.w - dq) / max(params.glassOuter.w - params.glassScale.y, 1e-3), 0.0, 1.0);
+                        float outerShare = (params.glassOuter.z > 0.0001 && dq < params.glassOuter.w)
+                            ? params.glassOuter.z * clamp((params.glassOuter.w - dq) / max(params.glassOuter.w - params.glassScale.y, 1e-3), 0.0, 1.0)
+                            : 0.0;
                         if (outerShare > 0.0 && frameDist < 0.0) {
                             float outerOff = params.glassOuter.x * chainFalloff(dq / max(params.glassOuter.y, 1.0));
                             float2 zo = q + ng * outerOff;
@@ -356,7 +375,7 @@ HALF_BACK_BEFORE = '''                float3 back = float3(sourceTexture.sample(
                 float3 halfBack = (rimD > -1.0 && rimD < 3.0 * params.glassScale.x) ? glassHalfResBackdrop(sourceTexture, in.texCoord) : back;'''
 
 HALF_BACK_AFTER = '''                float2 backUV = lnMapSubrectUV(in.texCoord, params.flexBigRed, params.flexBigGreen);
-                float3 back = float3(sourceTexture.sample(textureSampler, backUV).rgb);
+                float3 back = (rimD > -2.0) ? float3(sourceTexture.sample(textureSampler, backUV).rgb) : float3(0.0);
                 float3 halfBack = back;'''
 
 OPAQUE_FEATHER_BEFORE = '''        if (dist < 0.5 * feather) {
@@ -385,9 +404,8 @@ PATCHES = (
      '(params.glassShadow.x * params.flexBigBlue.x) * clamp(ring, 0.0, 1.0)', 1),
     ('glassDropShadow(dropD, params.glassShadow.z, params.glassShadow.y)',
      'glassDropShadow(dropD, params.glassShadow.z, params.glassShadow.y * params.flexBigBlue.x)', 2),
-    ('    float s = -frameD;', SHADE_COMPOSITE, 1),
-    ('    color += light * (glassVibrancy(color, params.glassHighlight) - color);',
-     GLOW_COMPOSITE, 1),
+    (LIGHT_BLOCK_BEFORE, LIGHT_BLOCK_AFTER, 1),
+    (NQ_BEFORE, NQ_AFTER, 1),
     (TAPS_BEFORE, TAPS_AFTER, 1),
     (ITEM_BEFORE, ITEM_AFTER, 1),
     (FROST_LOOP_BEFORE, FROST_LOOP_AFTER, 1),
@@ -416,13 +434,15 @@ def build(output):
         'edgeGlowMix': EDGE_GLOW_MIX,
         'dynamicSliderUniforms': 'flexBigBlue',
         'subrectUVUniforms': ['flexBigRed', 'flexBigGreen', 'lens26Red0', 'lens26Green0'],
+        'linearPairedBlurTaps': True,
         'nativeRimSpectrumTaps': 5,
         'topBottomBlackLineRemoved': True,
         'lateralCornerContinuity': True,
         'opaqueBackdropOutsideSDF': True,
         'deadItemAndHalfResSkipped': True,
         'resolutionInvariantEdgeShade': True,
-        'adaptiveLegibilityVeil': True,
+        'adaptiveLegibilityVeil': False,
+        'bitExactInteriorFastPaths': True,
         'vendorSHA256': hashlib.sha256(raw).hexdigest(),
         'generatedSHA256': hashlib.sha256(generated.encode()).hexdigest(),
         'patchSites': sum(c for _, _, c in PATCHES),

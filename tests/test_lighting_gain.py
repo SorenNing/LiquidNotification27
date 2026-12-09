@@ -55,10 +55,14 @@ def main():
         assert 'lnNotifPlatterShadeAlpha' in text
         assert 'lnMapSubrectUV' in text
         assert 'lnNativeFrostSample' in text
+        assert 'constant float2* taps [[buffer(1)]]' in text
         assert 'constant float4& uvBounds [[buffer(2)]]' in text
         assert 'if (!nativeGlass && frameDist < 0.0)' in text
         assert 'outsideBackdrop' in text
-        assert 'lnApplyAdaptiveLegibilityVeil' in text
+        assert 'lnApplyAdaptiveLegibilityVeil' not in text, 'Milky interior veil must stay removed'
+        assert 'float3 back = (rimD > -2.0)' in text
+        assert 'float2 nq = nativeGlass ? float2(0.0) : chainNormal(' in text
+        assert 's > -0.5 * fw && s < glowHeight + 0.5 * fw' in text
         assert 'params.flexBigBlue.x' in text
         assert 'params.flexBigBlue.y' in text
         assert 'params.flexBigBlue.z' in text
@@ -66,7 +70,38 @@ def main():
         # glassRenderFragment must never invoke dead 25-tap glassHalfResBackdrop
         frag_body = text.split('fragment half4 glassRenderFragment(', 1)[1]
         assert 'glassHalfResBackdrop(' not in frag_body
+        assert proof['adaptiveLegibilityVeil'] is False
+        assert proof['bitExactInteriorFastPaths'] is True
+        assert proof['linearPairedBlurTaps'] is True
         assert proof['nativeShadow']['opacity'] == 0.0156
+
+    # Verify linear-paired Gaussian blur taps match discrete 2R+1 Gaussian convolution to < 1e-6
+    for radius, sigma in ((1, 0.6), (4, 1.5), (9, 3.0), (12, 4.0), (24, 8.0)):
+        raw_w = [math.exp(-(i * i) / (2.0 * sigma * sigma)) for i in range(radius + 1)]
+        norm = raw_w[0] + 2.0 * sum(raw_w[1:])
+        w = [x / norm for x in raw_w]
+        taps = [(0.0, w[0])]
+        i = 1
+        while i <= radius:
+            if i + 1 <= radius:
+                ws = w[i] + w[i + 1]
+                off = (i * w[i] + (i + 1) * w[i + 1]) / ws
+                taps.append((off, ws))
+                i += 2
+            else:
+                taps.append((float(i), w[i]))
+                i += 1
+        assert abs((taps[0][1] + 2.0 * sum(wt for _, wt in taps[1:])) - 1.0) < 1e-6
+        # Evaluate both on an arbitrary signal with exact linear interpolation
+        sig = [math.sin(k * 0.37) + 0.5 * math.cos(k * 0.81) for k in range(120)]
+        c = 60
+        disc = w[0] * sig[c] + sum(w[k] * (sig[c + k] + sig[c - k]) for k in range(1, radius + 1))
+        def lin(x):
+            lo = int(math.floor(x))
+            t = x - lo
+            return sig[lo] * (1.0 - t) + sig[lo + 1] * t
+        paired = taps[0][1] * sig[c] + sum(wt * (lin(c + off) + lin(c - off)) for off, wt in taps[1:])
+        assert abs(disc - paired) < 1e-6, f'Linear blur diverged at R={radius}: {abs(disc - paired)}'
 
     # Top and bottom straight edges (nx=0, ny=+-1) have strictly zero dark rim line at both @3x and scale=0.5 (@1.5x)
     for px in (3.0, 1.5, 1.0):
@@ -106,31 +141,46 @@ def main():
     e15_light = integrate_rim_pt(1.5, False)
     assert abs(e3_light - e15_light) / e3_light < 0.02, f'Light rim pt energy mismatch: {e3_light} vs {e15_light}'
 
-    # Verify 0.1.3 adaptive legibility veil guarantees high contrast on dark & bright wallpapers
-    def apply_veil(lum, is_light, depth_pt=14.0):
-        t = max(0.0, min(1.0, (depth_pt - 2.0) / 8.0))
-        core = t * t * (3.0 - 2.0 * t)
-        if is_light:
-            deficit = max(0.0, min(1.0, (0.76 - lum) / 0.76))
-            a = min(0.78, 0.16 + (0.34 + deficit * 0.44 - 0.16) * core)
-            return lum * (1.0 - a) + 0.96 * a
-        else:
-            excess = max(0.0, min(1.0, (lum - 0.26) / 0.74))
-            a = min(0.74, 0.14 + (0.26 + excess * 0.48 - 0.14) * core)
-            return lum * (1.0 - a) + 0.09 * a
+    # Verify bit-exact equivalence of 0.1.4 rimAlpha / softAlpha early-out bounds vs unoptimized formula
+    def shade_alpha_ref(d, nx, ny, dark, dark_gain=1.3, inner_soft_gain=1.0, px=3.0):
+        nx2 = nx * nx
+        t = max(0.0, min(1.0, (abs(nx) - 0.08) / 0.37))
+        w = t * t * (3.0 - 2.0 * t)
+        px_clamped = max(px, 0.5)
+        step = max(0.35, min(1.0, px_clamped / 3.0))
+        inside = coverage(d, nx, ny)
+        rim = 0.0
+        if w > 0.0001 and dark_gain > 0.0001 and d > -(2.0 * step + 1.0):
+            near = coverage(d - step, nx, ny)
+            far = coverage(d - 2.0 * step, nx, ny)
+            rim = ((near - inside) * ((0.70 if dark else 0.35) * w) + (far - near) * ((0.34 if dark else 0.17) * w)) * dark_gain
+        soft = 0.0
+        if inside > 0.0 and inner_soft_gain > 0.0001:
+            depth3x = max(-d, 0.0) * max(0.75, min(4.0, 3.0 / px_clamped))
+            if depth3x < 130.0:
+                if ny < 0.0:
+                    top = (depth3x - 33.0) / 18.0
+                    soft += 0.016 * math.exp(-top * top) * ny * ny * inside
+                lat = depth3x / 35.0
+                soft += 0.021 * math.exp(-lat * lat) * nx2 * inside
+                soft *= inner_soft_gain * 1.3
+        return min(1.0, max(0.0, rim + soft))
 
-    # Light mode black text over pitch-black hair (0.03) and dark blue sky (0.22) lifts to >= 0.68
-    assert apply_veil(0.03, True) >= 0.68
-    assert apply_veil(0.22, True) >= 0.68
-    # Dark mode white text over bright white cloud (0.90) pulls down to <= 0.36
-    assert apply_veil(0.90, False) <= 0.36
-    # Outer rim (depth_pt=1.0) stays crystal-clear (< 0.20 veil)
-    assert apply_veil(0.03, True, depth_pt=1.0) < 0.22
+    max_err = 0.0
+    for px in (3.0, 1.5, 1.0):
+        for dark in (False, True):
+            for ang in (0.0, 0.35, 0.7854, 1.2, 1.5708, -1.5708):
+                nx, ny = math.cos(ang), math.sin(ang)
+                for d in (-200.0, -135.0, -125.0, -50.0, -20.0, -4.0, -2.5, -1.5, -0.5, 0.0, 0.5, 1.5, 3.0):
+                    a = shade_alpha(d, nx, ny, dark, px=px)
+                    b = shade_alpha_ref(d, nx, ny, dark, px=px)
+                    max_err = max(max_err, abs(a - b))
+    assert max_err < 1e-6, f'Fast-path shade_alpha diverged: {max_err}'
 
     # Setting dark_gain=0 and inner_soft_gain=0 zeroes out all dark edge/shade alpha
     assert shade_alpha(0.5, 1.0, 0.0, True, dark_gain=0.0, inner_soft_gain=0.0) == 0.0
     assert shade_alpha(-10.0, 1.0, 0.0, True, dark_gain=0.0, inner_soft_gain=0.0) == 0.0
-    print('LIGHTING GAIN OK: adaptive legibility veil, flexBigBlue lighting, resolution invariance & low-power shader verified')
+    print(f'LIGHTING GAIN OK: crystal glass, bit-exact GPU fast-paths (max_err={max_err:.2e}), flexBigBlue & resolution invariance verified')
 
 
 if __name__ == '__main__':

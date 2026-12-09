@@ -35,6 +35,7 @@ struct PooledTexture {
 struct CachedWeights {
     int32_t radius;
     float sigma;
+    int32_t pairCount;
     id<MTLBuffer> buffer;
 };
 
@@ -247,22 +248,24 @@ static bool EnsurePipelinesLocked(id<MTLDevice> device,
     return true;
 }
 
-static id<MTLBuffer> WeightsBufferLocked(id<MTLDevice> device, int32_t radius, float sigma) {
+static id<MTLBuffer> WeightsBufferLocked(id<MTLDevice> device, int32_t radius, float sigma, int32_t *outPairCount) {
     if (!gWeightsCache) gWeightsCache = new std::vector<CachedWeights>();
     for (const auto &entry : *gWeightsCache) {
         if (entry.radius == radius && fabsf(entry.sigma - sigma) < 1e-5f) {
+            if (outPairCount) *outPairCount = entry.pairCount;
             return entry.buffer;
         }
     }
-    int32_t count = radius > 0 ? radius + 1 : 1;
-    std::vector<float> weights((size_t)count, 0.0f);
-    LNTheseusComputeGaussianWeights(radius, sigma, weights.data());
-    id<MTLBuffer> buf = [device newBufferWithBytes:weights.data()
-                                            length:weights.size() * sizeof(float)
+    int32_t maxPairs = radius > 0 ? ((radius + 1) / 2) : 0;
+    std::vector<simd_float2> taps((size_t)(maxPairs + 1), simd_make_float2(0.0f, 0.0f));
+    int32_t pairCount = LNTheseusComputeLinearBlurTaps(radius, sigma, taps.data());
+    id<MTLBuffer> buf = [device newBufferWithBytes:taps.data()
+                                            length:(size_t)(pairCount + 1) * sizeof(simd_float2)
                                            options:MTLResourceStorageModeShared];
     if (!buf) return nil;
     if (gWeightsCache->size() >= 16) gWeightsCache->erase(gWeightsCache->begin());
-    gWeightsCache->push_back({radius, sigma, buf});
+    gWeightsCache->push_back({radius, sigma, pairCount, buf});
+    if (outPairCount) *outPairCount = pairCount;
     return buf;
 }
 
@@ -449,6 +452,31 @@ void LNTheseusComputeGaussianWeights(int32_t radius, float sigma, float *outWeig
     for (int32_t i = 1; i <= radius; ++i) sum += outWeights[i] * 2.0f;
     float invSum = sum > 0.0f ? (1.0f / sum) : 1.0f;
     for (int32_t i = 0; i <= radius; ++i) outWeights[i] *= invSum;
+}
+
+int32_t LNTheseusComputeLinearBlurTaps(int32_t radius, float sigma, simd_float2 *outTaps) {
+    if (!outTaps) return 0;
+    if (radius <= 0 || sigma <= 0.0f || !isfinite(sigma)) {
+        outTaps[0] = simd_make_float2(0.0f, 1.0f);
+        return 0;
+    }
+    int32_t clamped = radius > 24 ? 24 : radius;
+    float w[25] = {};
+    LNTheseusComputeGaussianWeights(clamped, sigma, w);
+    outTaps[0] = simd_make_float2(0.0f, w[0]);
+    int32_t pairs = 0;
+    for (int32_t i = 1; i <= clamped; i += 2) {
+        if (i + 1 <= clamped) {
+            float w0 = w[i];
+            float w1 = w[i + 1];
+            float wSum = w0 + w1;
+            float offset = (wSum > 1e-8f) ? (((float)i * w0 + (float)(i + 1) * w1) / wSum) : (float)i;
+            outTaps[++pairs] = simd_make_float2(offset, wSum);
+        } else {
+            outTaps[++pairs] = simd_make_float2((float)i, w[i]);
+        }
+    }
+    return pairs;
 }
 
 void LNTheseusBuildClearParamsWithPrefs(float widthPx,
@@ -659,6 +687,26 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
     LNTheseusSurfaceMapping mapping{};
     if (LNTheseusResolveSurfaceRects(origSrcW, origSrcH, sourceRect, dstW, dstH, destinationRect,
                                      geometry, &mapping) != LNTheseusSurfaceLocal) return NO;
+    return LNTheseusRenderMappedWithPrefs(device, explicitLibrary, commandBuffer,
+                                          sourceTexture, destinationTexture,
+                                          origSrcW, origSrcH, &mapping,
+                                          geometry, isDark, prefs);
+}
+
+BOOL LNTheseusRenderMappedWithPrefs(id<MTLDevice> device,
+                                    id<MTLLibrary> explicitLibrary,
+                                    id<MTLCommandBuffer> commandBuffer,
+                                    id<MTLTexture> sourceTexture,
+                                    id<MTLTexture> destinationTexture,
+                                    NSUInteger origSrcW,
+                                    NSUInteger origSrcH,
+                                    const LNTheseusSurfaceMapping *mappingPtr,
+                                    const LNNotificationGeometryState *geometry,
+                                    bool isDark,
+                                    const LNNotificationPrefs *prefs) {
+    if (!device || !commandBuffer || !sourceTexture || !destinationTexture || !mappingPtr ||
+        origSrcW == 0 || origSrcH == 0) return NO;
+    const LNTheseusSurfaceMapping &mapping = *mappingPtr;
 
     const float vpW = mapping.widthPx, vpH = mapping.heightPx;
     const float pixelsPerPoint = mapping.pixelsPerPoint;
@@ -700,6 +748,7 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
     id<MTLBuffer> quadBuffer = nil;
     id<MTLTexture> clearTex = nil;
     id<MTLBuffer> blurWeights = nil;
+    int32_t blurPairCount = 0;
     id<MTLTexture> scratchA = nil;
     id<MTLTexture> blurTex = nil;
     uint64_t ownedPairId = 0;
@@ -722,7 +771,7 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
         needsBlur = (uniforms.blurRadius > 0);
 
         if (needsBlur) {
-            blurWeights = WeightsBufferLocked(device, uniforms.blurRadius, uniforms.blurSigma);
+            blurWeights = WeightsBufferLocked(device, uniforms.blurRadius, uniforms.blurSigma, &blurPairCount);
             if (!blurWeights) return NO;
             // Reuse ANY active scratch pair in this commandBuffer large enough for (blurW, blurH):
             // Metal executes render passes sequentially, so all ~20 cards in a frame share 2 small
@@ -801,14 +850,14 @@ BOOL LNTheseusRenderToDestinationWithPrefs(id<MTLDevice> device,
         const simd_float2 vTexel = simd_make_float2(0.0f, srcVSpan / (float)blurH);
         if (!EncodeSubrectBlurPass(commandBuffer, pipes.blurV, sourceTexture, scratchA,
                                    blurW, blurH, srcU0, srcV0, srcU1, srcV1,
-                                   srcBounds, vTexel, blurWeights, uniforms.blurRadius)) {
+                                   srcBounds, vTexel, blurWeights, blurPairCount)) {
             return NO;
         }
         // Pass 2 (Horizontal): read scratchA (0..blurW, 0..blurH) -> write blurTex (0..blurW, 0..blurH)
         const simd_float2 hTexel = simd_make_float2(1.0f / scratchW, 0.0f);
         if (!EncodeSubrectBlurPass(commandBuffer, pipes.blurH, scratchA, blurTex,
                                    blurW, blurH, 0.0f, 0.0f, scratchU1, scratchV1,
-                                   scratchBounds, hTexel, blurWeights, uniforms.blurRadius)) {
+                                   scratchBounds, hTexel, blurWeights, blurPairCount)) {
             return NO;
         }
         const float bTexW = (float)blurTex.width;

@@ -313,7 +313,7 @@ NQ_BEFORE = '                    float2 nq = chainNormal(q, scaledCenter, warpHa
 NQ_AFTER = '                    float2 nq = nativeGlass ? float2(0.0) : chainNormal(q, scaledCenter, warpHalf, r, nTop, nTip, oval);'
 
 TAPS_BEFORE = '                int taps = (splitPx > 0.05) ? LENS_SPECTRUM_TAPS : 1;'
-TAPS_AFTER = '                int taps = (splitPx > 0.05) ? (nativeGlass ? 5 : LENS_SPECTRUM_TAPS) : 1;'
+TAPS_AFTER = '                int taps = (splitPx > 0.05) ? ((params.glassRim.x > 0.0) ? 5 : LENS_SPECTRUM_TAPS) : 1;'
 
 ITEM_BEFORE = '''                    float4 it = float4(0.0);
                     if (frameDist < 0.0) {'''

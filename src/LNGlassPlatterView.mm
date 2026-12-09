@@ -717,6 +717,7 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 @interface LNGlassPlatterView ()
 @property(nonatomic, strong) LNBackdropView *backdropView;
 @property(nonatomic, strong) CALayer *rearStackLayer;
+@property(nonatomic, strong) CAShapeLayer *rearMaskLayer;
 @property(nonatomic, strong) LNGlassBinding *binding;
 @property(nonatomic) CGRect lastShadowBounds;
 @property(nonatomic) CGFloat lastShadowRadius;
@@ -724,6 +725,11 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 @property(nonatomic) CGFloat lastRearRadius;
 @property(nonatomic) BOOL lastRearIsDark;
 @property(nonatomic) NSUInteger lastRearDepth;
+@property(nonatomic) CGRect rearCutoutRect;
+@property(nonatomic) CGFloat rearCutoutRadius;
+@property(nonatomic) CGRect lastRearMaskBounds;
+@property(nonatomic) CGRect lastRearMaskCutout;
+@property(nonatomic) CGFloat lastRearMaskRadius;
 @end
 
 @implementation LNGlassPlatterView
@@ -759,6 +765,11 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
         _lastShadowRadius = -1.0;
         _lastRearBounds = CGRectNull;
         _lastRearRadius = -1.0;
+        _rearCutoutRect = CGRectNull;
+        _rearCutoutRadius = 0.0;
+        _lastRearMaskBounds = CGRectNull;
+        _lastRearMaskCutout = CGRectNull;
+        _lastRearMaskRadius = -1.0;
 
         [LNLiveViews addObject:self];
     }
@@ -801,12 +812,96 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     }
 }
 
+- (void)ln_setRearStackCutoutRect:(CGRect)cutoutRect cornerRadius:(CGFloat)cornerRadius {
+    if (!isfinite(cornerRadius) || cornerRadius < 0.0) cornerRadius = 0.0;
+    BOOL valid = !CGRectIsNull(cutoutRect) && !CGRectIsEmpty(cutoutRect) &&
+                 isfinite(cutoutRect.origin.x) && isfinite(cutoutRect.origin.y) &&
+                 isfinite(cutoutRect.size.width) && isfinite(cutoutRect.size.height);
+    CGRect next = valid ? cutoutRect : CGRectNull;
+    BOOL sameRect = (CGRectIsNull(_rearCutoutRect) && CGRectIsNull(next)) ||
+                    (!CGRectIsNull(_rearCutoutRect) && !CGRectIsNull(next) &&
+                     fabs(_rearCutoutRect.origin.x - next.origin.x) <= 0.25 &&
+                     fabs(_rearCutoutRect.origin.y - next.origin.y) <= 0.25 &&
+                     fabs(_rearCutoutRect.size.width - next.size.width) <= 0.25 &&
+                     fabs(_rearCutoutRect.size.height - next.size.height) <= 0.25);
+    if (sameRect && fabs(_rearCutoutRadius - cornerRadius) <= 0.1) return;
+    _rearCutoutRect = next;
+    _rearCutoutRadius = cornerRadius;
+    if (_notificationStackDepth > 0 && !CGRectIsEmpty(self.bounds)) {
+        BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+        CGFloat w = CGRectGetWidth(self.bounds);
+        CGFloat h = CGRectGetHeight(self.bounds);
+        CGFloat halfShort = MIN(w, h) * 0.5;
+        CGFloat radius = self.glassCornerRadius;
+        if (!(radius > 0.0 && isfinite(radius))) radius = MIN(w, h) * 0.24;
+        if (radius > halfShort) radius = halfShort;
+        [self ln_updateRearStackAppearanceWithBounds:self.bounds radius:radius isDark:isDark];
+    }
+}
+
+- (void)ln_updateRearStackMaskWithBounds:(CGRect)bounds {
+    if (!_rearStackLayer) return;
+    if (CGRectIsNull(_rearCutoutRect) || CGRectIsEmpty(_rearCutoutRect)) {
+        if (_rearStackLayer.mask) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _rearStackLayer.mask = nil;
+            [CATransaction commit];
+        }
+        _lastRearMaskBounds = CGRectNull;
+        _lastRearMaskCutout = CGRectNull;
+        _lastRearMaskRadius = -1.0;
+        return;
+    }
+    if (_rearStackLayer.mask == _rearMaskLayer &&
+        CGRectEqualToRect(_lastRearMaskBounds, bounds) &&
+        !CGRectIsNull(_lastRearMaskCutout) &&
+        fabs(_lastRearMaskCutout.origin.x - _rearCutoutRect.origin.x) <= 0.25 &&
+        fabs(_lastRearMaskCutout.origin.y - _rearCutoutRect.origin.y) <= 0.25 &&
+        fabs(_lastRearMaskCutout.size.width - _rearCutoutRect.size.width) <= 0.25 &&
+        fabs(_lastRearMaskCutout.size.height - _rearCutoutRect.size.height) <= 0.25 &&
+        fabs(_lastRearMaskRadius - _rearCutoutRadius) <= 0.1) {
+        return;
+    }
+    if (!_rearMaskLayer) {
+        _rearMaskLayer = [CAShapeLayer layer];
+        _rearMaskLayer.fillRule = kCAFillRuleEvenOdd;
+        _rearMaskLayer.fillColor = UIColor.blackColor.CGColor;
+    }
+    // Inset the front-card cutout slightly by 0.5pt to avoid 1px antialiased seam along the front rim.
+    CGRect hole = CGRectInset(_rearCutoutRect, 0.5, 0.5);
+    if (hole.size.width <= 1.0 || hole.size.height <= 1.0) {
+        if (_rearStackLayer.mask) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _rearStackLayer.mask = nil;
+            [CATransaction commit];
+        }
+        return;
+    }
+    CGFloat maxHoleRadius = MIN(CGRectGetWidth(hole), CGRectGetHeight(hole)) * 0.5;
+    CGFloat holeRadius = MIN(MAX(_rearCutoutRadius - 0.5, 0.0), maxHoleRadius);
+    UIBezierPath *maskPath = [UIBezierPath bezierPathWithRect:bounds];
+    UIBezierPath *holePath = [UIBezierPath bezierPathWithRoundedRect:hole cornerRadius:holeRadius];
+    [maskPath appendPath:holePath];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _rearMaskLayer.frame = bounds;
+    _rearMaskLayer.path = maskPath.CGPath;
+    if (_rearStackLayer.mask != _rearMaskLayer) _rearStackLayer.mask = _rearMaskLayer;
+    [CATransaction commit];
+    _lastRearMaskBounds = bounds;
+    _lastRearMaskCutout = _rearCutoutRect;
+    _lastRearMaskRadius = _rearCutoutRadius;
+}
+
 - (void)ln_updateRearStackAppearanceWithBounds:(CGRect)bounds radius:(CGFloat)radius isDark:(BOOL)isDark {
     if (_rearStackLayer && !_rearStackLayer.hidden &&
         CGRectEqualToRect(_lastRearBounds, bounds) &&
         fabs(_lastRearRadius - radius) <= 0.001 &&
         _lastRearIsDark == isDark &&
         _lastRearDepth == _notificationStackDepth) {
+        [self ln_updateRearStackMaskWithBounds:bounds];
         return;
     }
     if (!_rearStackLayer) {
@@ -819,11 +914,11 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     BOOL deep = (_notificationStackDepth >= 2);
     // Clean, subtle translucent rear-card tint (zero CABackdropLayer / zero double-refraction).
     UIColor *fill = isDark
-        ? [UIColor colorWithRed:0.10 green:0.11 blue:0.13 alpha:(deep ? 0.22 : 0.30)]
-        : [UIColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:(deep ? 0.22 : 0.30)];
+        ? [UIColor colorWithRed:0.14 green:0.16 blue:0.20 alpha:(deep ? 0.16 : 0.24)]
+        : [UIColor colorWithRed:0.95 green:0.97 blue:1.00 alpha:(deep ? 0.18 : 0.26)];
     UIColor *border = isDark
-        ? [UIColor colorWithWhite:1.0 alpha:(deep ? 0.14 : 0.22)]
-        : [UIColor colorWithWhite:1.0 alpha:(deep ? 0.26 : 0.40)];
+        ? [UIColor colorWithWhite:1.0 alpha:(deep ? 0.16 : 0.26)]
+        : [UIColor colorWithWhite:1.0 alpha:(deep ? 0.28 : 0.42)];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _rearStackLayer.hidden = NO;
@@ -836,6 +931,7 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     _lastRearRadius = radius;
     _lastRearIsDark = isDark;
     _lastRearDepth = _notificationStackDepth;
+    [self ln_updateRearStackMaskWithBounds:bounds];
 }
 
 - (void)setViewportCulled:(BOOL)viewportCulled {
@@ -853,9 +949,17 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     if (_notificationStackDepth == clamped) return;
     _notificationStackDepth = clamped;
     if (clamped == 0) {
+        _rearCutoutRect = CGRectNull;
+        _rearCutoutRadius = 0.0;
+        _lastRearMaskBounds = CGRectNull;
+        _lastRearMaskCutout = CGRectNull;
+        _lastRearMaskRadius = -1.0;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        if (_rearStackLayer) _rearStackLayer.hidden = YES;
+        if (_rearStackLayer) {
+            _rearStackLayer.mask = nil;
+            _rearStackLayer.hidden = YES;
+        }
         _backdropView.hidden = NO;
         [self ln_applyShadowPrefs];
         [CATransaction commit];

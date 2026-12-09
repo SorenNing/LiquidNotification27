@@ -1,6 +1,11 @@
-# Notification 27 (`LiquidNotification27`) 0.1.4
+# Notification 27 (`LiquidNotification27`) 0.1.5
 
-Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for crystal-clear glass, native dark-wallpaper text contrast, native iOS 17 stack handling, and ultra-low GPU/CPU/power overhead.
+Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for crystal-clear glass, native dark-wallpaper text contrast, zero-false-positive grouped stacks, and ultra-low GPU/CPU/power overhead.
+
+## 0.1.5 Front-Card Stack Blackout Fix & Rear-Card EvenOdd Cutout Mask
+- **Fixed Front-Card Blackout in Collapsed Stacks (`src/LNNotificationHooks.mm`)**: Removed blind trust in `LNNativeStackDepthKey` (`_layoutGroupedViewForGroupingLayout:atIndex:`) and sticky `LNDimmingStackDepthKey` (`configureStackDimmingForTransform:`), which could misclassify the frontmost card of a grouped stack as a rear card (`depth >= 1`) and blank its glass & text. Native iOS 17.2 grouped/dimming hooks now act solely as zero-overhead event triggers for `LNRefreshStackList`, which strictly requires another visible sibling drawn above (`LNStackCellDrawsAbove`) and geometrically covering (`LNStackCoversRear`) a card before marking it rear—mathematically guaranteeing the frontmost card always stays `depth == 0`.
+- **Rear-Card `EvenOdd` Front-Area Cutout (`src/LNGlassPlatterView.h/.mm`, `src/LNNotificationHooks.mm`)**: Masks out the portion of rear stacked cards covered by the front card using a `CAShapeLayer` (`kCAFillRuleEvenOdd`, inset `0.5pt`), keeping the wallpaper behind the crystal-clear front card 100% pure with zero dark inner box bleed while preserving clean bottom stack edges.
+- **Viewport Cull Revival Guard (`src/LNNotificationHooks.mm`)**: Adds `LNReviveOverlayIfVisible` in `LNUpdateMaterial` so cards pushed back on-screen without a scroll-offset delta wake immediately.
 
 ## 0.1.4 Crystal-Clear Glass, Native Contrast & Zero-Visual-Change Performance Overhaul
 - **Removed Milky Interior Veil (`tools/notification-lighting.py`)**: Completely removed `lnApplyAdaptiveLegibilityVeil` to restore 100% transparent liquid glass without plastic white haze or gray inner transition rings.

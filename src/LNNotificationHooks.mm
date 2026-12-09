@@ -33,7 +33,6 @@
 @interface LNStackListState : NSObject
 @property(nonatomic, strong) NSHashTable<LNGlassPlatterView *> *cards;
 @property(nonatomic) BOOL refreshPending;
-@property(nonatomic) BOOL hasNativeStack;
 @property(nonatomic) CGPoint lastViewportOffset;
 @property(nonatomic) CGSize lastViewportSize;
 @property(nonatomic) BOOL hasViewportSample;
@@ -55,8 +54,6 @@ static const void *LNContrastHostKey = &LNContrastHostKey;
 static const void *LNStackListStateKey = &LNStackListStateKey;
 static const void *LNStackRegistrationKey = &LNStackRegistrationKey;
 static const void *LNStackOrigAlphaKey = &LNStackOrigAlphaKey;
-static const void *LNNativeStackDepthKey = &LNNativeStackDepthKey;
-static const void *LNDimmingStackDepthKey = &LNDimmingStackDepthKey;
 static const CFTimeInterval LNMaterialRescanInterval = 1.50;
 static const CFTimeInterval LNPlatterScanScheduleInterval = 1.00;
 
@@ -94,9 +91,8 @@ static void LNRestoreContrastForMaterial(UIView *material);
 static void LNOnWallpaperLegibilityChanged(void);
 static void LNUpdateViewportCulling(void);
 static void LNScheduleViewportCulling(void);
-static NSUInteger LNResolvedNativeDepthForEntry(LNStackRegistration *entry);
+static void LNReviveOverlayIfVisible(LNGlassPlatterView *overlay);
 static void LNApplyDepthToEntry(LNStackRegistration *entry, LNGlassPlatterView *overlay, NSUInteger depth);
-static void LNSyncOverlaysForCellOrShortLook(UIView *targetView);
 static UIView *LNAncestorWithClass(UIView *view, NSString *name);
 static BOOL LNHasClassInAncestors(UIView *view, NSString *name);
 static void LNFindLiveActivityContent(UIView *root, BOOL *hasCustomContent, BOOL *hasActivityContent);
@@ -327,16 +323,15 @@ static void LNScheduleViewportCulling(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ LNUpdateViewportCulling(); });
 }
 
-static NSUInteger LNResolvedNativeDepthForEntry(LNStackRegistration *entry) {
-    if (!entry) return 0;
-    UIView *list = entry.list;
-    BOOL grouped = list ? LNReadBoolGetter(list, "isGrouped", NO) : NO;
-    if (!grouped) return 0;
-    NSNumber *cellDepth = entry.cell ? objc_getAssociatedObject(entry.cell, LNNativeStackDepthKey) : nil;
-    NSNumber *dimDepth = entry.shortLook ? objc_getAssociatedObject(entry.shortLook, LNDimmingStackDepthKey) : nil;
-    NSUInteger dCell = cellDepth ? MIN(cellDepth.unsignedIntegerValue, (NSUInteger)2) : 0;
-    NSUInteger dDim = dimDepth ? MIN(dimDepth.unsignedIntegerValue, (NSUInteger)2) : 0;
-    return MAX(dCell, dDim);
+static void LNReviveOverlayIfVisible(LNGlassPlatterView *overlay) {
+    if (!overlay || !overlay.viewportCulled) return;
+    UIWindow *win = overlay.window;
+    if (!win || win.hidden || win.alpha <= 0.01) return;
+    CGRect rectInWin = [overlay convertRect:overlay.bounds toView:win];
+    CGRect padded = CGRectInset(win.bounds, -120.0, -120.0);
+    if (!CGRectIsEmpty(rectInWin) && CGRectIntersectsRect(rectInWin, padded)) {
+        overlay.viewportCulled = NO;
+    }
 }
 
 static void LNApplyDepthToEntry(LNStackRegistration *entry, LNGlassPlatterView *overlay, NSUInteger depth) {
@@ -344,18 +339,6 @@ static void LNApplyDepthToEntry(LNStackRegistration *entry, LNGlassPlatterView *
     NSUInteger clamped = MIN(depth, (NSUInteger)2);
     overlay.notificationStackDepth = clamped;
     LNApplyRearStackContent(entry, overlay, clamped);
-}
-
-static void LNSyncOverlaysForCellOrShortLook(UIView *targetView) {
-    if (!targetView || !LNOwnedOverlays) return;
-    for (LNGlassPlatterView *overlay in LNOwnedOverlays.allObjects) {
-        LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
-        if (!entry) continue;
-        if (entry.cell == targetView || entry.shortLook == targetView) {
-            NSUInteger depth = LNResolvedNativeDepthForEntry(entry);
-            LNApplyDepthToEntry(entry, overlay, depth);
-        }
-    }
 }
 
 static UIView *LNAncestorWithClass(UIView *view, NSString *name) {
@@ -578,15 +561,6 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
         }
         return;
     }
-    if (state.hasNativeStack) {
-        // Native iOS 17.2 _layoutGroupedViewForGroupingLayout / configureStackDimmingForTransform
-        // already reports exact stack depths without O(N^2) geometry scans.
-        for (LNGlassPlatterView *overlay in cards) {
-            LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
-            if (entry) LNApplyDepthToEntry(entry, overlay, LNResolvedNativeDepthForEntry(entry));
-        }
-        return;
-    }
     UIWindow *window = list.window;
     CGRect visibleBounds = window ? CGRectIntersection(list.bounds, [window convertRect:window.bounds toView:list]) : CGRectNull;
     enum { kMaxVisibleStackCards = 32 };
@@ -639,20 +613,32 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
         ++count;
     }
 
+    // Strict geometric + z-order coverage adjudication: a front card with no visible
+    // sibling drawn above and covering it is mathematically guaranteed depth == 0.
     for (NSUInteger rear = 0; rear < count; ++rear) {
-        NSUInteger depth = LNResolvedNativeDepthForEntry(visibleEntries[rear]);
-        if (depth == 0) {
-            UIView *firstCoveringCell = nil;
-            for (NSUInteger front = 0; front < count; ++front) {
-                UIView *frontCell = visibleCells[front];
-                if (frontCell == visibleCells[rear] || frontCell == firstCoveringCell) continue;
-                if (!LNStackCoversRear(visibleRects[front], visibleRects[rear]) ||
-                    !LNStackCellDrawsAbove(frontCell, visibleCells[rear], list)) continue;
-                firstCoveringCell = frontCell;
-                if (++depth == 2) break;
+        NSUInteger depth = 0;
+        UIView *firstCoveringCell = nil;
+        CGRect cutoutLocal = CGRectNull;
+        CGFloat cutoutRadius = 0.0;
+        for (NSUInteger front = 0; front < count; ++front) {
+            UIView *frontCell = visibleCells[front];
+            if (frontCell == visibleCells[rear] || frontCell == firstCoveringCell) continue;
+            if (!LNStackCoversRear(visibleRects[front], visibleRects[rear]) ||
+                !LNStackCellDrawsAbove(frontCell, visibleCells[rear], list)) continue;
+            LNGlassPlatterView *frontOverlay = visibleOverlays[front];
+            CGRect frontInRear = [frontOverlay convertRect:frontOverlay.bounds toView:visibleOverlays[rear]];
+            if (!CGRectIsEmpty(frontInRear)) {
+                cutoutLocal = CGRectIsNull(cutoutLocal) ? frontInRear : CGRectUnion(cutoutLocal, frontInRear);
+                CGFloat r = frontOverlay.glassCornerRadius;
+                if (r > cutoutRadius) cutoutRadius = r;
             }
+            firstCoveringCell = frontCell;
+            if (++depth == 2) break;
         }
         LNApplyDepthToEntry(visibleEntries[rear], visibleOverlays[rear], depth);
+        if (depth > 0) {
+            [visibleOverlays[rear] ln_setRearStackCutoutRect:cutoutLocal cornerRadius:cutoutRadius];
+        }
     }
 }
 
@@ -700,10 +686,7 @@ static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatte
     LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
     if (entry && entry.list == list && entry.cell == cell && entry.material == material &&
         entry.platter == platter && entry.shortLook == shortLook) {
-        LNStackListState *existingState = objc_getAssociatedObject(list, LNStackListStateKey);
-        if (existingState && existingState.hasNativeStack) {
-            LNApplyDepthToEntry(entry, overlay, LNResolvedNativeDepthForEntry(entry));
-        } else if (LNReadBoolGetter(list, "isGrouped", NO)) {
+        if (LNReadBoolGetter(list, "isGrouped", NO)) {
             LNScheduleStackRefresh(list);
         } else if (overlay.notificationStackDepth != 0 || entry.contentDimmed) {
             LNApplyDepthToEntry(entry, overlay, 0);
@@ -725,10 +708,10 @@ static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatte
     entry.material = material;
     objc_setAssociatedObject(overlay, LNStackRegistrationKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [state.cards addObject:overlay];
-    if (state.hasNativeStack) {
-        LNApplyDepthToEntry(entry, overlay, LNResolvedNativeDepthForEntry(entry));
-    } else if (LNReadBoolGetter(list, "isGrouped", NO)) {
+    if (LNReadBoolGetter(list, "isGrouped", NO)) {
         LNScheduleStackRefresh(list);
+    } else if (overlay.notificationStackDepth != 0) {
+        LNApplyDepthToEntry(entry, overlay, 0);
     }
     LNScheduleViewportCulling();
 }
@@ -738,8 +721,18 @@ static void LNStackListLayout(id self, SEL cmd) {
     if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
     UIView *list = (UIView *)self;
     LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
-    if (state && state.cards.count && !state.hasNativeStack && LNReadBoolGetter(list, "isGrouped", NO)) {
-        LNScheduleStackRefresh(list);
+    if (state && state.cards.count) {
+        if (LNReadBoolGetter(list, "isGrouped", NO)) {
+            LNScheduleStackRefresh(list);
+        } else {
+            for (LNGlassPlatterView *overlay in state.cards.allObjects) {
+                LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
+                if (overlay.notificationStackDepth != 0 || entry.contentDimmed) {
+                    if (entry) LNApplyDepthToEntry(entry, overlay, 0);
+                    else overlay.notificationStackDepth = 0;
+                }
+            }
+        }
     }
     if ([list isKindOfClass:UIScrollView.class]) {
         UIScrollView *sv = (UIScrollView *)list;
@@ -773,9 +766,8 @@ static void LNStackListSetGroupedHook(id self, SEL cmd, BOOL grouped) {
     if (!grouped) {
         for (LNGlassPlatterView *overlay in state.cards.allObjects) {
             LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
-            if (entry.cell) objc_setAssociatedObject(entry.cell, LNNativeStackDepthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (entry.shortLook) objc_setAssociatedObject(entry.shortLook, LNDimmingStackDepthKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            LNApplyDepthToEntry(entry, overlay, 0);
+            if (entry) LNApplyDepthToEntry(entry, overlay, 0);
+            else overlay.notificationStackDepth = 0;
         }
     } else {
         LNScheduleStackRefresh(list);
@@ -790,18 +782,11 @@ static void LNStackListLayoutGroupedHook(id self, SEL cmd, id view, NSUInteger i
     }
     if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
     UIView *list = (UIView *)self;
-    if (![view isKindOfClass:UIView.class]) return;
     LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
-    if (!state) {
-        state = [LNStackListState new];
-        state.cards = [NSHashTable weakObjectsHashTable];
-        objc_setAssociatedObject(list, LNStackListStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!state || !state.cards.count) return;
+    if (LNReadBoolGetter(list, "isGrouped", NO)) {
+        LNScheduleStackRefresh(list);
     }
-    state.hasNativeStack = YES;
-    BOOL grouped = LNReadBoolGetter(list, "isGrouped", YES);
-    NSUInteger depth = grouped ? MIN(index, (NSUInteger)2) : 0;
-    objc_setAssociatedObject(view, LNNativeStackDepthKey, @(depth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    LNSyncOverlaysForCellOrShortLook((UIView *)view);
 }
 
 static void LNShortLookDimmingHook(id self, SEL cmd, CGAffineTransform transform) {
@@ -810,15 +795,13 @@ static void LNShortLookDimmingHook(id self, SEL cmd, CGAffineTransform transform
     }
     if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
     UIView *shortLook = (UIView *)self;
-    NSUInteger depth = 0;
-    if (!CGAffineTransformIsIdentity(transform)) {
-        double scale = hypot(transform.a, transform.b);
-        if (scale < 0.995) depth = (scale < 0.90) ? 2 : 1;
+    UIView *list = LNStackListForCell(shortLook);
+    if (!list) return;
+    LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
+    if (!state || !state.cards.count) return;
+    if (LNReadBoolGetter(list, "isGrouped", NO)) {
+        LNScheduleStackRefresh(list);
     }
-    NSNumber *prev = objc_getAssociatedObject(shortLook, LNDimmingStackDepthKey);
-    if (prev && prev.unsignedIntegerValue == depth) return;
-    objc_setAssociatedObject(shortLook, LNDimmingStackDepthKey, @(depth), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    LNSyncOverlaysForCellOrShortLook(shortLook);
 }
 
 static void LNGroupListSetLegibilityHook(id self, SEL cmd, id settings) {
@@ -901,6 +884,7 @@ static void LNUpdateMaterial(UIView *material) {
                 if (fabs(overlay.glassCornerRadius - radius) > 0.01) overlay.glassCornerRadius = radius;
                 LNSetMaterialBackdropPaused(material, YES);
                 LNApplyContrastForMaterial(material, host);
+                LNReviveOverlayIfVisible(overlay);
                 [overlay ln_refreshGeometry];
                 LNTrackStackOverlay(material, host, overlay);
                 return;
@@ -936,6 +920,7 @@ static void LNUpdateMaterial(UIView *material) {
         fabs(overlay.glassCornerRadius - radius) < 0.01) {
         LNSetMaterialBackdropPaused(material, YES);
         LNApplyContrastForMaterial(material, platterHost);
+        LNReviveOverlayIfVisible(overlay);
         [overlay ln_refreshGeometry];
         LNTrackStackOverlay(material, platterHost, overlay);
         return;
@@ -966,6 +951,7 @@ static void LNUpdateMaterial(UIView *material) {
     if (!material.hidden) material.hidden = YES;
     LNSetMaterialBackdropPaused(material, YES);
     LNApplyContrastForMaterial(material, platterHost);
+    LNReviveOverlayIfVisible(overlay);
     [overlay ln_refreshGeometry];
     LNTrackStackOverlay(material, platterHost, overlay);
     objc_setAssociatedObject(material, LNInstallingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

@@ -31,6 +31,7 @@ void LNRestoreWallpaperContrastForView(UIView * _Nullable view);
 @property(nonatomic) BOOL continuousCapsule;
 @property(nonatomic) NSUInteger notificationStackDepth;
 @property(nonatomic) BOOL viewportCulled;
+- (void)ln_setRearStackCutoutRect:(CGRect)cutoutRect cornerRadius:(CGFloat)cornerRadius;
 - (void)ln_refreshGeometry;
 - (void)ln_deactivate;
 @end

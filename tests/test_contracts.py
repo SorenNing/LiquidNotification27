@@ -31,7 +31,7 @@ def main():
     ctrl = dict(line.split(': ', 1) for line in (P / 'control').read_text().splitlines() if ': ' in line)
     assert ctrl['Package'] == cfg['package'] == 'com.ning.liquidnotification'
     assert ctrl['Name'] == cfg['displayName'] == 'Notification 27'
-    assert ctrl['Version'] == cfg['version'] == '0.1.4'
+    assert ctrl['Version'] == cfg['version'] == '0.1.5'
     assert ctrl['Author'] == 'Ning' and ctrl['Maintainer'] == 'Ning'
     assert ctrl['Conflicts'] == 'com.ning.notificationplatterglass'
     assert 'preferenceloader' in ctrl['Depends']
@@ -70,7 +70,7 @@ def main():
     assert 'MatchesSurfaceBoundsPairAt' in backboard_render, 'World-origin bounds calibration required'
     assert 'LNTheseusRenderMappedWithPrefs' in backboard_render, 'Single-pass prevalidated Metal render required'
     assert 'notify_register_dispatch' in backboard_render and 'gPrefsGeneration' in backboard_render
-    assert '@"version": @"0.1.4"' in backboard_render
+    assert '@"version": @"0.1.5"' in backboard_render
 
     platter_view = (P / 'src/LNGlassPlatterView.mm').read_text()
     assert 'LNSetIfChanged(layer, @"ignoresScreenClip", @NO)' in platter_view
@@ -78,6 +78,7 @@ def main():
     assert 'LNSetIfChanged(layer, @"reducesCaptureBitDepth", @YES)' in platter_view
     assert 'setReducesCaptureBitDepth:' in platter_view
     assert 'notificationStackDepth' in platter_view and 'rearStackLayer' in platter_view
+    assert 'ln_setRearStackCutoutRect:' in platter_view and 'kCAFillRuleEvenOdd' in platter_view
     assert 'viewportCulled' in platter_view and 'LNUpdateWallpaperLegibilityFromSettings' in platter_view
     assert 'LNApplyWallpaperContrastToView' in platter_view and 'LNRestoreWallpaperContrastForView' in platter_view
     assert 'LNPrefsShadowOpacity' in platter_view
@@ -87,13 +88,18 @@ def main():
     refresh_body = platter_view.split('- (void)ln_refreshGeometry {', 1)[1]
     assert 'binding.variant ^=' not in refresh_body, 'ln_refreshGeometry must not flip variant per resize'
 
-    # Fail-closed guard, native 17.2 stack/legibility hooks, native backdrop pause & viewport culling
+    # Fail-closed guard, geometric+z-order stack adjudication (no blind index/dimming blackout),
+    # native backdrop pause & viewport culling
     hooks = (P / 'src/LNNotificationHooks.mm').read_text()
     actions = (P / 'src/LNActionGlass.mm').read_text()
     assert 'LNBackboardIsReady()' in hooks and 'LNBackboardIsReady()' in actions
     assert 'LNRestoreAllMaterials()' in hooks and 'LNRestoreAllActionGlass()' in hooks
     assert 'LNApplyRearStackContent' in hooks and 'LNRestoreRearStackContent' in hooks
     assert 'LNStackCoversRear' in hooks and 'NCNotificationListView' in hooks
+    assert 'ln_setRearStackCutoutRect:' in hooks and 'LNReviveOverlayIfVisible' in hooks
+    assert 'LNNativeStackDepthKey' not in hooks, 'Blind index-based stack depth must stay removed'
+    assert 'LNDimmingStackDepthKey' not in hooks, 'Sticky transform-dimming stack depth must stay removed'
+    assert 'hasNativeStack' not in hooks, 'Never bypass geometric front-card protection'
     assert '_layoutGroupedViewForGroupingLayout:atIndex:isExistingView:leadingViewHeight:' in hooks
     assert 'configureStackDimmingForTransform:' in hooks
     assert 'LNSetMaterialBackdropPaused' in hooks
@@ -105,8 +111,8 @@ def main():
     # Native system Settings bundle contracts (pure PSListController, 17 titled sliders, 0..100 default 50, zero icons)
     info = plistlib.loads((P / 'prefs/Resources/Info.plist').read_bytes())
     assert info['CFBundleExecutable'] == 'LiquidNotificationPrefs'
-    assert info['CFBundleShortVersionString'] == '0.1.4'
-    assert info['CFBundleVersion'] == '0.1.4'
+    assert info['CFBundleShortVersionString'] == '0.1.5'
+    assert info['CFBundleVersion'] == '0.1.5'
     assert info['NSPrincipalClass'] == 'LNPrefsController'
 
     entry = plistlib.loads((P / 'prefs/Notification27.plist').read_bytes())['entry']
@@ -159,7 +165,7 @@ def main():
         assert proof['bitExactInteriorFastPaths'] is True
         assert proof['patchSites'] == 15
 
-    print('CONTRACTS OK: Notification 27 0.1.4 crystal glass, native legibility/stack & zero-overhead invariants verified')
+    print('CONTRACTS OK: Notification 27 0.1.5 crystal glass, anti-blackout stack cutout & zero-overhead invariants verified')
 
 
 if __name__ == '__main__':

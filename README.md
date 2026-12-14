@@ -1,6 +1,10 @@
-# Notification 27 (`LiquidNotification27`) 0.1.5
+# Notification 27 (`LiquidNotification27`) 0.1.6
 
 Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for crystal-clear glass, native dark-wallpaper text contrast, zero-false-positive grouped stacks, and ultra-low GPU/CPU/power overhead.
+
+## 0.1.6 Transparent GlassPlatter for Floating Banners
+
+Floating short-look banners use the GlassPlatter light/dark rim profiles and a subtle shadow, with a clear center: no tint, blur, or Metal refraction on that surface. Native text, gestures and transitions stay in place. Lock-screen/Notification Center cards, folded-stack masking, Live Activities and action buttons keep the 0.1.5 renderer. Shared optical settings continue to apply to those surfaces, not to the fixed GlassPlatter banner chrome. The existing backend-readiness fallback remains in effect for the plugin.
 
 ## 0.1.5 Front-Card Stack Blackout Fix & Rear-Card EvenOdd Cutout Mask
 - **Fixed Front-Card Blackout in Collapsed Stacks (`src/LNNotificationHooks.mm`)**: Removed blind trust in `LNNativeStackDepthKey` (`_layoutGroupedViewForGroupingLayout:atIndex:`) and sticky `LNDimmingStackDepthKey` (`configureStackDimmingForTransform:`), which could misclassify the frontmost card of a grouped stack as a rear card (`depth >= 1`) and blank its glass & text. Native iOS 17.2 grouped/dimming hooks now act solely as zero-overhead event triggers for `LNRefreshStackList`, which strictly requires another visible sibling drawn above (`LNStackCellDrawsAbove`) and geometrically covering (`LNStackCoversRear`) a card before marking it rear—mathematically guaranteeing the frontmost card always stays `depth == 0`.

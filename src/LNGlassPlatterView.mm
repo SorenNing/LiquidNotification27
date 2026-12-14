@@ -2,6 +2,8 @@
 #import "LNNotificationIPC.h"
 #import "LNNotificationPrefs.h"
 #include "LNNotificationSlots.h"
+#include "LNBannerRimMath.h"
+#include <stdlib.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
@@ -716,6 +718,12 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 
 @interface LNGlassPlatterView ()
 @property(nonatomic, strong) LNBackdropView *backdropView;
+@property(nonatomic, strong) CALayer *bannerShade;
+@property(nonatomic, strong) CALayer *bannerGlow;
+@property(nonatomic) CGRect bannerFrame;
+@property(nonatomic) CGFloat bannerRadius;
+@property(nonatomic) CGFloat bannerScale;
+@property(nonatomic) BOOL bannerDark;
 @property(nonatomic, strong) CALayer *rearStackLayer;
 @property(nonatomic, strong) CAShapeLayer *rearMaskLayer;
 @property(nonatomic, strong) LNGlassBinding *binding;
@@ -731,6 +739,53 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 @property(nonatomic) CGRect lastRearMaskCutout;
 @property(nonatomic) CGFloat lastRearMaskRadius;
 @end
+
+// Cached, premultiplied rim only: no body fill, backdrop capture or blur.
+static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BOOL dark) {
+    const size_t w = (size_t)llround(size.width * scale), h = (size_t)llround(size.height * scale);
+    if (!w || !h || w > 3072 || h > 3072 || w*h > 1000000) return nil;
+    static NSCache<NSString *, NSArray *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 12; cache.totalCostLimit = 8*1024*1024; });
+    NSString *key = [NSString stringWithFormat:@"%a:%a:%a:%a:%d", (double)size.width,
+                     (double)size.height, (double)radius, (double)scale, (int)dark];
+    NSArray *images = [cache objectForKey:key];
+    if (images) return images;
+    NSMutableArray *output = [NSMutableArray arrayWithCapacity:2];
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return nil;
+    NSMutableData *shade = [NSMutableData dataWithLength:w*h*4];
+    NSMutableData *glow = [NSMutableData dataWithLength:w*h*4];
+    uint8_t *a = (uint8_t *)shade.mutableBytes, *b = (uint8_t *)glow.mutableBytes;
+    const double hw = (size.width/2 - 1.0 - LN_BR_SIDE_INSET - LN_BR_BODY_INSET) * scale;
+    const double hh = (size.height/2 - 1.0 + LN_BR_OUTSET - LN_BR_BODY_INSET) * scale;
+    const double r = LNBRRadius(hw*2, hh*2, (radius - LN_BR_BODY_INSET)*scale);
+    for (size_t y = 0; y < h; y++) {
+        const double dy = y + 0.5 - h*0.5;
+        for (size_t x = 0; x < (w+1)/2; x++) {
+            const double dx = x + 0.5 - w*0.5;
+            LNBRRimBytes px = LNBRSampleRim(LNBRRim(dx, dy, hw, hh, r), dark);
+            const size_t columns[] = {x, w-1-x};
+            for (size_t col : columns) {
+                const size_t i = (y*w+col)*4;
+                a[i+3] = px.shade;
+                b[i] = b[i+1] = b[i+2] = b[i+3] = px.glow;
+            }
+        }
+    }
+    for (NSData *data in @[shade, glow]) {
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        CGImageRef image = provider ? CGImageCreate(w,h,8,32,w*4,space,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,provider,NULL,false,kCGRenderingIntentDefault) : NULL;
+        if (provider) CGDataProviderRelease(provider);
+        if (image) [output addObject:CFBridgingRelease(image)];
+    }
+    CGColorSpaceRelease(space);
+    if (output.count != 2) return nil;
+    images = [output copy];
+    [cache setObject:images forKey:key cost:w*h*8];
+    return images;
+}
 
 @implementation LNGlassPlatterView
 
@@ -792,6 +847,12 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 }
 
 - (void)ln_applyShadowPrefs {
+    if (_transparentBanner) {
+        self.layer.shadowOpacity = LN_BR_SHADOW_OPACITY;
+        self.layer.shadowRadius = LN_BR_SHADOW_SIGMA;
+        self.layer.shadowOffset = CGSizeMake(0, LN_BR_SHADOW_OFFSET);
+        return;
+    }
     if (!LNFrontPrefsLoaded) {
         LNFrontPrefs = LNNotificationLoadPrefs();
         LNFrontPrefsLoaded = YES;
@@ -1082,6 +1143,51 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     }
 }
 
+- (void)setTransparentBanner:(BOOL)transparentBanner {
+    if (_transparentBanner == transparentBanner) return;
+    [self ln_deactivate];
+    _transparentBanner = transparentBanner;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _bannerShade.hidden = !transparentBanner;
+    _bannerGlow.hidden = !transparentBanner;
+    _backdropView.hidden = transparentBanner || _notificationStackDepth > 0;
+    self.layer.shadowPath = NULL;
+    _lastShadowBounds = CGRectNull;
+    [self ln_applyShadowPrefs];
+    [CATransaction commit];
+    [self ln_refreshGeometry];
+}
+
+- (void)ln_updateBannerWithBounds:(CGRect)bounds radius:(CGFloat)radius dark:(BOOL)dark {
+    CGFloat scale = self.traitCollection.displayScale;
+    if (!isfinite(scale) || scale <= 0 || scale > 4) scale = 2;
+    CGRect frame = CGRectInset(bounds, -1, -1);
+    if (_bannerShade && CGRectEqualToRect(frame, _bannerFrame) && radius == _bannerRadius &&
+        scale == _bannerScale && dark == _bannerDark && self.layer.shadowPath) return;
+    NSArray *images = LNBannerRimImages(frame.size, radius, scale, dark);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!_bannerShade) {
+        _bannerShade = [CALayer layer];
+        _bannerGlow = [CALayer layer];
+        _bannerGlow.compositingFilter = @"plusL";
+        [self.layer addSublayer:_bannerShade];
+        [self.layer addSublayer:_bannerGlow];
+    }
+    _bannerShade.frame = _bannerGlow.frame = frame;
+    _bannerShade.contentsScale = _bannerGlow.contentsScale = scale;
+    _bannerShade.contents = images.count == 2 ? images[0] : nil;
+    _bannerGlow.contents = images.count == 2 ? images[1] : nil;
+    CGRect body = CGRectInset(bounds, LN_BR_SIDE_INSET + LN_BR_BODY_INSET, LN_BR_BODY_INSET - LN_BR_OUTSET);
+    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:MAX(0, radius-LN_BR_BODY_INSET)].CGPath;
+    _bannerFrame = frame;
+    _bannerRadius = radius;
+    _bannerScale = scale;
+    _bannerDark = dark;
+    [CATransaction commit];
+}
+
 - (void)ln_refreshGeometry {
     if (!NSThread.isMainThread) return;
     uint64_t readyState = LNBackboardReadyState();
@@ -1104,6 +1210,10 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
     if (radius > halfShort) radius = halfShort;
 
     BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+    if (_transparentBanner && _notificationStackDepth == 0) {
+        [self ln_updateBannerWithBounds:bounds radius:radius dark:isDark];
+        return;
+    }
     if (_notificationStackDepth > 0) {
         [self ln_deactivate];
         if (!_backdropView.hidden) _backdropView.hidden = YES;

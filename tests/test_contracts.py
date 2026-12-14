@@ -31,7 +31,7 @@ def main():
     ctrl = dict(line.split(': ', 1) for line in (P / 'control').read_text().splitlines() if ': ' in line)
     assert ctrl['Package'] == cfg['package'] == 'com.ning.liquidnotification'
     assert ctrl['Name'] == cfg['displayName'] == 'Notification 27'
-    assert ctrl['Version'] == cfg['version'] == '0.1.5'
+    assert ctrl['Version'] == cfg['version'] == '0.1.6'
     assert ctrl['Author'] == 'Ning' and ctrl['Maintainer'] == 'Ning'
     assert ctrl['Conflicts'] == 'com.ning.notificationplatterglass'
     assert 'preferenceloader' in ctrl['Depends']
@@ -70,7 +70,7 @@ def main():
     assert 'MatchesSurfaceBoundsPairAt' in backboard_render, 'World-origin bounds calibration required'
     assert 'LNTheseusRenderMappedWithPrefs' in backboard_render, 'Single-pass prevalidated Metal render required'
     assert 'notify_register_dispatch' in backboard_render and 'gPrefsGeneration' in backboard_render
-    assert '@"version": @"0.1.5"' in backboard_render
+    assert '@"version": @"0.1.6"' in backboard_render
 
     platter_view = (P / 'src/LNGlassPlatterView.mm').read_text()
     assert 'LNSetIfChanged(layer, @"ignoresScreenClip", @NO)' in platter_view
@@ -111,8 +111,8 @@ def main():
     # Native system Settings bundle contracts (pure PSListController, 17 titled sliders, 0..100 default 50, zero icons)
     info = plistlib.loads((P / 'prefs/Resources/Info.plist').read_bytes())
     assert info['CFBundleExecutable'] == 'LiquidNotificationPrefs'
-    assert info['CFBundleShortVersionString'] == '0.1.5'
-    assert info['CFBundleVersion'] == '0.1.5'
+    assert info['CFBundleShortVersionString'] == '0.1.6'
+    assert info['CFBundleVersion'] == '0.1.6'
     assert info['NSPrincipalClass'] == 'LNPrefsController'
 
     entry = plistlib.loads((P / 'prefs/Notification27.plist').read_bytes())['entry']
@@ -165,7 +165,19 @@ def main():
         assert proof['bitExactInteriorFastPaths'] is True
         assert proof['patchSites'] == 15
 
-    print('CONTRACTS OK: Notification 27 0.1.5 crystal glass, anti-blackout stack cutout & zero-overhead invariants verified')
+    hooks = (P / 'src/LNNotificationHooks.mm').read_text()
+    banner_host = hooks.split('static BOOL LNIsTransparentBannerHost(UIView *platter) {', 1)[1].split('\n}', 1)[0]
+    for excluded in ('NCNotificationListCell', 'NCNotificationListView', 'NCNotificationListSupplementaryHostingView'):
+        assert excluded in banner_host
+    assert 'return shortLook && dimmable;' in banner_host
+    assert hooks.count('overlay.transparentBanner = material.superview ==') == 3
+    glass = (P / 'src/LNGlassPlatterView.mm').read_text()
+    chrome = glass.split('- (void)ln_updateBannerWithBounds:', 1)[1].split('\n}', 1)[0]
+    assert 'LNBannerRimImages(' in chrome and 'plusL' in chrome
+    assert 'backgroundColor' not in chrome and 'UIBlurEffect' not in chrome
+    assert '_backdropView.hidden = transparentBanner || _notificationStackDepth > 0;' in glass
+    assert 'if (_transparentBanner && _notificationStackDepth == 0)' in glass
+    print('CONTRACTS OK: Notification 27 0.1.6 transparent banners and original stack isolation')
 
 
 if __name__ == '__main__':

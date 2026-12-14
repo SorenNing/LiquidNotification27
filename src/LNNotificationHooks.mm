@@ -411,6 +411,22 @@ static UIView *LNMaterialPlatterHost(UIView *material) {
     return nil;
 }
 
+// Floating short looks only. Never opt the scrollable/folded list into clear banner chrome.
+static BOOL LNIsTransparentBannerHost(UIView *platter) {
+    const char *name = platter ? class_getName([platter class]) : NULL;
+    if (!name || strcmp(name, "PLPlatterView") != 0) return NO;
+    BOOL shortLook = NO, dimmable = NO;
+    for (UIView *node = platter.superview; node; node = node.superview) {
+        const char *cls = class_getName([node class]);
+        if (!cls) continue;
+        if (strcmp(cls, "NCNotificationListCell") == 0 || strcmp(cls, "NCNotificationListView") == 0 ||
+            strcmp(cls, "NCNotificationListSupplementaryHostingView") == 0) return NO;
+        if (strcmp(cls, "NCNotificationShortLookView") == 0) shortLook = YES;
+        if (strcmp(cls, "NCDimmableView") == 0) dimmable = YES;
+    }
+    return shortLook && dimmable;
+}
+
 static BOOL LNIsTargetPlatter(UIView *platter) {
     const char *selfCls = platter ? class_getName([platter class]) : NULL;
     if (selfCls && strcmp(selfCls, "NCNotificationSummaryPlatterView") == 0)
@@ -885,6 +901,7 @@ static void LNUpdateMaterial(UIView *material) {
                 LNSetMaterialBackdropPaused(material, YES);
                 LNApplyContrastForMaterial(material, host);
                 LNReviveOverlayIfVisible(overlay);
+                overlay.transparentBanner = material.superview == host && LNIsTransparentBannerHost(host);
                 [overlay ln_refreshGeometry];
                 LNTrackStackOverlay(material, host, overlay);
                 return;
@@ -921,6 +938,7 @@ static void LNUpdateMaterial(UIView *material) {
         LNSetMaterialBackdropPaused(material, YES);
         LNApplyContrastForMaterial(material, platterHost);
         LNReviveOverlayIfVisible(overlay);
+        overlay.transparentBanner = material.superview == platterHost && LNIsTransparentBannerHost(platterHost);
         [overlay ln_refreshGeometry];
         LNTrackStackOverlay(material, platterHost, overlay);
         return;
@@ -938,6 +956,7 @@ static void LNUpdateMaterial(UIView *material) {
     } else if (overlay.superview != nil && overlay.superview != parent) {
         [overlay removeFromSuperview];
     }
+    overlay.transparentBanner = material.superview == platterHost && LNIsTransparentBannerHost(platterHost);
     if (overlay.superview != parent || [parent.subviews indexOfObjectIdenticalTo:overlay] != overlayIndex) {
         if (overlay.superview == parent) [overlay removeFromSuperview];
         materialIndex = [parent.subviews indexOfObjectIdenticalTo:material];

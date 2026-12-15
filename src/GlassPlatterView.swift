@@ -4,10 +4,6 @@ import UIKit
 
 /// Glass-only platter extracted from the hosted 27TabBar 0.2.50 appearance.
 public final class GlassPlatterView: UIView {
-    private static let bodyInset: CGFloat = 2.0 / 3.0
-    private static let chromeSideInset: CGFloat = 1.0 / 3.0
-    private static let chromeOutset: CGFloat = 1.0 / 6.0
-    private var chromeRect: CGRect { bounds.insetBy(dx: Self.chromeSideInset, dy: -Self.chromeOutset) }
     private static let darkEdgeGlow: [CGFloat] = [53, 38, 25, 10, 8, 7, 6, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1]
     private static let lightEdgeGlow: [CGFloat] = [43, 30, 17, 6, 4, 3, 2, 2, 1, 1]
     private let platter = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialLight))
@@ -15,7 +11,13 @@ public final class GlassPlatterView: UIView {
     private let edgeShadeLayer = CALayer()
     private let edgeGlowLayer = CALayer()
     private var edgeKey: [CGFloat]?
-    private var shadowSize: CGSize = .zero
+    private var shadowKey: [CGFloat]?
+    public var cornerRadius: CGFloat = 0 {
+        didSet { if cornerRadius != oldValue { setNeedsLayout() } }
+    }
+    public var usesContinuousCorners = false {
+        didSet { if usesContinuousCorners != oldValue { setNeedsLayout() } }
+    }
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -50,9 +52,10 @@ public final class GlassPlatterView: UIView {
         guard bounds.width > bounds.height, bounds.height > 2 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let body = chromeRect.insetBy(dx: Self.bodyInset, dy: Self.bodyInset)
-        platter.frame = body
-        platter.layer.cornerRadius = body.height / 2
+        platter.frame = bounds
+        let radius = min(max(cornerRadius, 0), min(bounds.width, bounds.height) / 2)
+        platter.layer.cornerCurve = usesContinuousCorners ? .continuous : .circular
+        platter.layer.cornerRadius = radius
         updateEdges()
         updateShadow()
         CATransaction.commit()
@@ -72,7 +75,7 @@ public final class GlassPlatterView: UIView {
 
     private func updateEdges() {
         let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : UIScreen.main.scale
-        let raw = chromeRect.insetBy(dx: -1, dy: -1)
+        let raw = bounds.insetBy(dx: -1, dy: -1)
         var frame = raw
         if let window {
             let inWindow = convert(raw, to: window)
@@ -88,13 +91,12 @@ public final class GlassPlatterView: UIView {
         edgeShadeLayer.frame = frame
         edgeGlowLayer.frame = frame
         let dark = traitCollection.userInterfaceStyle == .dark
-        let key: [CGFloat] = [chromeRect.width, chromeRect.height, frame.width, frame.height,
-                              frame.minX, frame.minY, scale, dark ? 1 : 0]
+        let key: [CGFloat] = [bounds.width, bounds.height, frame.width, frame.height,
+                              frame.minX, frame.minY, scale, cornerRadius, dark ? 1 : 0]
         guard key != edgeKey else { return }
         edgeKey = key
-        let body = chromeRect.insetBy(dx: Self.bodyInset, dy: Self.bodyInset)
-            .offsetBy(dx: -frame.minX, dy: -frame.minY)
-        let images = Self.edgeImages(size: frame.size, body: body, scale: scale, isDark: dark, antialias: true)
+        let body = bounds.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let images = Self.edgeImages(size: frame.size, body: body, radius: cornerRadius, scale: scale, isDark: dark, antialias: true)
         edgeShadeLayer.contentsScale = scale
         edgeGlowLayer.contentsScale = scale
         edgeShadeLayer.contents = images.shade
@@ -103,14 +105,15 @@ public final class GlassPlatterView: UIView {
 
     private func updateShadow() {
         let size = bounds.size
-        guard size != shadowSize else { return }
-        shadowSize = size
+        let key = [size.width, size.height, cornerRadius]
+        guard key != shadowKey else { return }
+        shadowKey = key
         let sigma: CGFloat = 2.8
         let offset: CGFloat = 8.03
         let margin = (sigma * 3 + offset).rounded(.up)
         shadowLayer.frame = bounds.insetBy(dx: -margin, dy: -margin)
         shadowLayer.contentsScale = 2
-        shadowLayer.contents = Self.shadowImage(bar: size, margin: margin, sigma: sigma,
+        shadowLayer.contents = Self.shadowImage(bar: size, cornerRadius: cornerRadius, margin: margin, sigma: sigma,
                                                 offset: offset, opacity: 0.012, scale: 2)
     }
 
@@ -129,15 +132,16 @@ public final class GlassPlatterView: UIView {
         return distance < 0 ? 1 - area : area
     }
 
-    private static func edgeImages(size: CGSize, body: CGRect, scale: CGFloat, isDark: Bool, antialias: Bool = false) -> (shade: CGImage?, glow: CGImage?) {
+    private static func edgeImages(size: CGSize, body: CGRect, radius requestedRadius: CGFloat, scale: CGFloat, isDark: Bool, antialias: Bool = false) -> (shade: CGImage?, glow: CGImage?) {
         let width = Int((size.width * scale).rounded()), height = Int((size.height * scale).rounded())
         guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return (nil, nil) }
         var shade = [UInt8](repeating: 0, count: width * height * 4)
         var glow = [UInt8](repeating: 0, count: width * height * 4)
         let glowProfile = isDark ? darkEdgeGlow : lightEdgeGlow
-        let radius = body.height * scale / 2
+        let radius = min(max(requestedRadius, 0), min(body.width, body.height) / 2) * scale
         let centerX = body.midX * scale, centerY = body.midY * scale
-        let straight = body.width * scale / 2 - radius
+        let straightX = body.width * scale / 2 - radius
+        let straightY = body.height * scale / 2 - radius
         func profile(_ values: [CGFloat], at depth: CGFloat) -> CGFloat {
             let position = depth - 0.5
             guard position < CGFloat(values.count - 1) else { return 0 }
@@ -149,16 +153,22 @@ public final class GlassPlatterView: UIView {
         for y in 0..<height {
             for x in 0..<width {
                 let dx = CGFloat(x) + 0.5 - centerX, dy = CGFloat(y) + 0.5 - centerY
-                let qx = abs(dx) - straight, qy = abs(dy)
-                var normalX: CGFloat = 0, normalY: CGFloat = dy < 0 ? -1 : 1
-                var distance: CGFloat
-                if qx > 0 {
-                    let length = max((qx * qx + qy * qy).squareRoot(), 0.0001)
+                let qx = abs(dx) - straightX, qy = abs(dy) - straightY
+                let sy: CGFloat = dy < 0 ? -1 : 1
+                let normalX: CGFloat, normalY: CGFloat, distance: CGFloat
+                if qx > 0 && qy > 0 {
+                    let length = (qx * qx + qy * qy).squareRoot()
                     distance = length - radius
                     normalX = qx / length
-                    normalY = (dy < 0 ? -1 : 1) * qy / length
+                    normalY = sy * qy / length
+                } else if qx > qy {
+                    distance = qx - radius
+                    normalX = 1
+                    normalY = 0
                 } else {
                     distance = qy - radius
+                    normalX = 0
+                    normalY = sy
                 }
                 let side = pow(normalX * normalX, 3)
                 let vertical = pow(normalY * normalY, 0.8)
@@ -211,17 +221,17 @@ public final class GlassPlatterView: UIView {
         return (image(&shade), image(&glow))
     }
 
-    static func shadowImage(bar: CGSize, margin: CGFloat, sigma: CGFloat, offset: CGFloat, opacity: CGFloat, scale: CGFloat) -> CGImage? {
+    static func shadowImage(bar: CGSize, cornerRadius: CGFloat, margin: CGFloat, sigma: CGFloat, offset: CGFloat, opacity: CGFloat, scale: CGFloat) -> CGImage? {
         let width = Int(((bar.width + 2 * margin) * scale).rounded())
         let height = Int(((bar.height + 2 * margin) * scale).rounded())
         let rows = max(Int((bar.height * scale).rounded()), 1)
         guard width > 0, height > 0 else { return nil }
         let spread = max(sigma * scale, 0.5) * 2.0.squareRoot()
-        let radius = bar.height * scale / 2
+        let radius = min(max(cornerRadius, 0), min(bar.width, bar.height) / 2) * scale
         let left = margin * scale
         var horizontal = [Float](repeating: 0, count: rows * width)
         for row in 0..<rows {
-            let y = CGFloat(row) + 0.5 - radius
+            let y = max(0, abs(CGFloat(row) + 0.5 - bar.height * scale / 2) - (bar.height * scale / 2 - radius))
             let half = max(radius * radius - y * y, 0).squareRoot()
             let start = left + radius - half
             let end = left + bar.width * scale - radius + half

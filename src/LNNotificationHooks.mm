@@ -5,6 +5,7 @@
 #include <string.h>
 
 extern "C" void *LNCreateGlassPlatter(void);
+extern "C" void LNSetGlassPlatterRadius(void *, double, int32_t);
 static char stateKey;
 static IMP originalLayout, originalMove, originalAlpha, originalHidden;
 
@@ -24,17 +25,17 @@ static BOOL LNIsNotificationMaterial(UIView *material) {
     UIView *platter = nil;
     for (UIView *v = material.superview; v; v = v.superview) {
         if (LNNameIs(v, "PLPlatterView")) { platter = v; break; }
-        if (LNNameIs(v, "NCNotificationShortLookView")) return NO;
+        if (LNNameIs(v, "NCNotificationShortLookView") || [v isKindOfClass:UIControl.class]) return NO;
     }
-    if (!platter) return NO;
+    if (!platter || material.superview != platter) return NO;
     BOOL shortLook = NO, cell = NO, dimmable = NO;
     for (UIView *v = platter.superview; v; v = v.superview) {
-        if (LNNameIs(v, "NCNotificationListSupplementaryHostingView")) return NO;
+        if (LNNameIs(v, "NCNotificationListSupplementaryHostingView") || [v isKindOfClass:UIControl.class]) return NO;
         shortLook |= LNNameIs(v, "NCNotificationShortLookView");
         cell |= LNNameIs(v, "NCNotificationListCell");
         dimmable |= LNNameIs(v, "NCDimmableView");
     }
-    return shortLook && (cell || (dimmable && material.superview == platter));
+    return shortLook && (cell || dimmable) && material.superview == platter;
 }
 
 static void LNRestore(UIView *material, LNMaterialState *state) {
@@ -55,6 +56,15 @@ static void LNSyncMaterial(UIView *material) {
         LNRestore(material, state);
         return;
     }
+    CALayer *shape = material.layer;
+    if (shape.cornerRadius <= 0 && parent.layer.cornerRadius > 0 &&
+        CGRectEqualToRect(material.frame, parent.bounds) && CGAffineTransformIsIdentity(material.transform)) shape = parent.layer;
+    CGFloat nativeRadius = shape.cornerRadius;
+    if (!isfinite(nativeRadius) || nativeRadius <= 0 ||
+        shape.maskedCorners != (kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner)) {
+        LNRestore(material, state);
+        return;
+    }
     if (!state) {
         if (material.hidden || material.alpha <= 0.01) return;
         state = [LNMaterialState new];
@@ -67,6 +77,8 @@ static void LNSyncMaterial(UIView *material) {
     if (!CGRectEqualToRect(glass.bounds, bounds)) glass.bounds = bounds;
     if (!CGPointEqualToPoint(glass.center, material.center)) glass.center = material.center;
     if (!CGAffineTransformEqualToTransform(glass.transform, material.transform)) glass.transform = material.transform;
+    const BOOL continuous = [shape.cornerCurve isEqualToString:kCACornerCurveContinuous];
+    LNSetGlassPlatterRadius((__bridge void *)glass, nativeRadius, continuous ? 1 : 0);
     if (glass.layer.zPosition != material.layer.zPosition) glass.layer.zPosition = material.layer.zPosition;
     if (glass.alpha != material.alpha) glass.alpha = material.alpha;
     if (glass.hidden != material.hidden) glass.hidden = material.hidden;
@@ -86,13 +98,13 @@ static void LNAlpha(UIView *view, SEL cmd, CGFloat alpha) {
     ((void (*)(UIView *,SEL,CGFloat))originalAlpha)(view, cmd, alpha);
     LNMaterialState *state = objc_getAssociatedObject(view, &stateKey);
     if (state) state.glass.alpha = view.alpha;
-    else if (view.window && alpha > 0.01) [view setNeedsLayout];
+    else if (NSThread.isMainThread && view.window && alpha > 0.01 && LNIsNotificationMaterial(view)) [view setNeedsLayout];
 }
 static void LNHidden(UIView *view, SEL cmd, BOOL hidden) {
     ((void (*)(UIView *,SEL,BOOL))originalHidden)(view, cmd, hidden);
     LNMaterialState *state = objc_getAssociatedObject(view, &stateKey);
     if (state) state.glass.hidden = view.hidden;
-    else if (view.window && !hidden) [view setNeedsLayout];
+    else if (NSThread.isMainThread && view.window && !hidden && LNIsNotificationMaterial(view)) [view setNeedsLayout];
 }
 
 static void LNInstall(Class cls, SEL selector, IMP hook, IMP *original) {

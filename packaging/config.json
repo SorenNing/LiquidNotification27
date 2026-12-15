@@ -3,7 +3,7 @@
   "displayName": "Notification 27",
   "repository": "SorenNing/LiquidNotification27",
   "package": "com.ning.liquidnotification",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "deployment": "17.0",
   "glassBaseline": "ning682/GlassPlatter df6eca8f00abcdd078b1aafc431223388558f706",
   "author": "Ning&Vadim Drobinin",

@@ -1,8 +1,8 @@
 Package: com.ning.liquidnotification
 Name: Notification 27
-Version: 0.1.11
+Version: 0.1.12
 Architecture: iphoneos-arm64
-Description: Original GlassPlatter background for notifications, banners, and supported notification and Lock Screen buttons.
+Description: Translucent GlassPlatter backgrounds for notifications, banners, and supported notification and Lock Screen buttons.
 Depends: mobilesubstrate, firmware (>= 17.0)
 Conflicts: com.ning.notificationplatterglass
 Section: Tweaks

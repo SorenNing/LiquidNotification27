@@ -6,7 +6,21 @@ import UIKit
 public final class GlassPlatterView: UIView {
     private static let darkEdgeGlow: [CGFloat] = [53, 38, 25, 10, 8, 7, 6, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1]
     private static let lightEdgeGlow: [CGFloat] = [43, 30, 17, 6, 4, 3, 2, 2, 1, 1]
-    private let platter = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialLight))
+    // Only the material is attenuated. The native foreground and the rim/shadow
+    // layers must not participate in the blur interpolation or wash.
+    private let platter = UIVisualEffectView(effect: nil)
+    private let wash = CAGradientLayer()
+    private var blurAnimator: UIViewPropertyAnimator?
+    enum Tone: Int32 {
+        case standard = 0, quickIdle = 1, quickSelected = 2
+    }
+    var tone: Tone = .standard {
+        didSet {
+            guard tone != oldValue else { return }
+            updateWash()
+            if (oldValue == .standard) != (tone == .standard) { refreshBlur() }
+        }
+    }
     private let shadowLayer = CALayer()
     private let edgeShadeLayer = CALayer()
     private let edgeGlowLayer = CALayer()
@@ -35,10 +49,15 @@ public final class GlassPlatterView: UIView {
         isUserInteractionEnabled = false
         shadowLayer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
         layer.addSublayer(shadowLayer)
-        platter.overrideUserInterfaceStyle = .light
         platter.isUserInteractionEnabled = false
         platter.clipsToBounds = true
         addSubview(platter)
+        // The wash is a sibling below the unmodified rim, never a layer on
+        // the host control. Keep it independent of UIKit effect transitions.
+        wash.actions = ["bounds": NSNull(), "position": NSNull(), "colors": NSNull(),
+                        "cornerRadius": NSNull(), "cornerCurve": NSNull()]
+        wash.masksToBounds = true
+        layer.addSublayer(wash)
         for edge in [edgeShadeLayer, edgeGlowLayer] {
             edge.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
             layer.addSublayer(edge)
@@ -56,6 +75,9 @@ public final class GlassPlatterView: UIView {
         let radius = min(max(cornerRadius, 0), min(bounds.width, bounds.height) / 2)
         platter.layer.cornerCurve = usesContinuousCorners ? .continuous : .circular
         platter.layer.cornerRadius = radius
+        wash.frame = bounds
+        wash.cornerCurve = platter.layer.cornerCurve
+        wash.cornerRadius = radius
         updateEdges()
         updateShadow()
         CATransaction.commit()
@@ -68,7 +90,57 @@ public final class GlassPlatterView: UIView {
         }
     }
 
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        refreshBlur()
+    }
+
+    private func refreshBlur() {
+        // Keep a single paused interpolation while attached. Never animate
+        // the rest of the platter, and release it when a cell is recycled.
+        if let old = blurAnimator, old.state == .active {
+            old.stopAnimation(true)
+        }
+        blurAnimator = nil
+        platter.effect = nil
+        guard window != nil else { return }
+        let effect = UIBlurEffect(style: .systemUltraThinMaterial)
+        let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) { [weak self] in
+            self?.platter.effect = effect
+        }
+        animator.scrubsLinearly = true
+        blurAnimator = animator
+        animator.pauseAnimation()
+        animator.fractionComplete = tone == .standard ? 0.18 : 0.14
+    }
+
+    private func updateWash() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let white: CGFloat
+        let top: CGFloat
+        let bottom: CGFloat
+        switch tone {
+        case .standard:
+            white = dark ? 0.04 : 1.0
+            top = dark ? 0.24 : 0.30
+            bottom = dark ? 0.29 : 0.25
+        case .quickIdle:
+            // White glyphs need contrast even over a very bright wallpaper.
+            white = 0.06
+            top = 0.32
+            bottom = 0.36
+        case .quickSelected:
+            // A selected flashlight uses the native active glyph.
+            white = 1.0
+            top = 0.57
+            bottom = 0.52
+        }
+        wash.colors = [UIColor(white: white, alpha: top).cgColor,
+                       UIColor(white: white, alpha: bottom).cgColor]
+    }
+
     private func applyAppearance() {
+        updateWash()
         edgeKey = nil
         setNeedsLayout()
     }

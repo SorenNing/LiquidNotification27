@@ -15,3 +15,10 @@ public func LNSetGlassPlatterRadius(_ pointer: UnsafeMutableRawPointer, _ radius
     view.cornerRadius = CGFloat(radius)
     view.usesContinuousCorners = continuous != 0
 }
+
+@_cdecl("LNSetGlassPlatterTone")
+@MainActor
+public func LNSetGlassPlatterTone(_ pointer: UnsafeMutableRawPointer, _ tone: Int32) {
+    let view = Unmanaged<GlassPlatterView>.fromOpaque(pointer).takeUnretainedValue()
+    view.tone = GlassPlatterView.Tone(rawValue: tone) ?? .standard
+}

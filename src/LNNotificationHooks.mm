@@ -7,6 +7,8 @@
 
 extern "C" void *LNCreateGlassPlatter(void);
 extern "C" void LNSetGlassPlatterRadius(void *, double, int32_t);
+extern "C" void LNSetGlassPlatterTone(void *, int32_t);
+enum LNTone : int32_t { LNStandard = 0, LNQuickIdle = 1, LNQuickSelected = 2 };
 static char stateKey, buttonMaterialKey;
 static IMP originalLayout, originalMove, originalAlpha, originalHidden;
 
@@ -93,6 +95,11 @@ static void LNSyncBackground(UIView *material, UIView *control, BOOL roundButton
     if (!CGAffineTransformEqualToTransform(glass.transform, material.transform)) glass.transform = material.transform;
     const BOOL continuous = [shape.cornerCurve isEqualToString:kCACornerCurveContinuous];
     LNSetGlassPlatterRadius((__bridge void *)glass, nativeRadius, continuous ? 1 : 0);
+    LNTone tone = LNStandard;
+    if (LNNameIs(control, "CSQuickActionsButton") && [control isKindOfClass:UIControl.class]) {
+        tone = [(UIControl *)control isSelected] ? LNQuickSelected : LNQuickIdle;
+    }
+    LNSetGlassPlatterTone((__bridge void *)glass, tone);
     if (glass.layer.zPosition != material.layer.zPosition) glass.layer.zPosition = material.layer.zPosition;
     if (glass.alpha != material.alpha) glass.alpha = material.alpha;
     if (glass.hidden != material.hidden) glass.hidden = material.hidden;

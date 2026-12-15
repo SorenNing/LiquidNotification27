@@ -720,6 +720,8 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 @interface LNGlassPlatterView ()
 @property(nonatomic, strong) LNBackdropView *backdropView;
 @property(nonatomic, strong) CALayer *clearRim;
+@property(nonatomic, strong) UIVisualEffectView *clearMaterial;
+@property(nonatomic) BOOL clearMaterialDark;
 @property(nonatomic, copy) NSArray<UIBezierPath *> *clearCoverPaths;
 @property(nonatomic) CGRect clearMaskFrame;
 @property(nonatomic, strong) CAShapeLayer *clearMask;
@@ -1193,6 +1195,10 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _clearRim.hidden = !transparentGlass;
+    if (!transparentGlass) {
+        [_clearMaterial removeFromSuperview];
+        _clearMaterial = nil;
+    }
     _clearRim.mask = nil;
     _rearStackLayer.mask = nil;
     _backdropView.hidden = transparentGlass || _notificationStackDepth > 0;
@@ -1214,6 +1220,7 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     [CATransaction setDisableActions:YES];
     if (!_bannerShade) {
         _clearRim = [CALayer layer];
+        _clearRim.zPosition = 1.0;
         [self.layer addSublayer:_clearRim];
         _bannerShade = [CALayer layer];
         _bannerGlow = [CALayer layer];
@@ -1236,6 +1243,24 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     [CATransaction commit];
 }
 
+- (void)ln_updateClearMaterialInBounds:(CGRect)bounds radius:(CGFloat)radius dark:(BOOL)dark {
+    if (!_clearMaterial) {
+        _clearMaterial = [[UIVisualEffectView alloc] initWithEffect:nil];
+        _clearMaterial.backgroundColor = UIColor.clearColor;
+        _clearMaterial.userInteractionEnabled = NO;
+        _clearMaterial.accessibilityElementsHidden = YES;
+        _clearMaterial.clipsToBounds = YES;
+        _clearMaterial.layer.cornerCurve = kCACornerCurveContinuous;
+    }
+    if (_clearMaterial.superview != self) [self insertSubview:_clearMaterial atIndex:0];
+    if (!CGRectEqualToRect(_clearMaterial.frame, bounds)) _clearMaterial.frame = bounds;
+    if (_clearMaterial.layer.cornerRadius != radius) _clearMaterial.layer.cornerRadius = radius;
+    if (!_clearMaterial.effect || _clearMaterialDark != dark) {
+        _clearMaterialDark = dark;
+        _clearMaterial.effect = [UIBlurEffect effectWithStyle:dark ? UIBlurEffectStyleSystemUltraThinMaterialDark : UIBlurEffectStyleSystemUltraThinMaterialLight];
+    }
+}
+
 - (void)ln_refreshGeometry {
     if (!NSThread.isMainThread) return;
     uint64_t readyState = LNBackboardReadyState();
@@ -1248,6 +1273,7 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     if (!ready || !win || win.hidden || win.alpha <= 0.01 ||
         self.hidden || self.alpha <= 0.01 || _viewportCulled ||
         !isfinite(w) || !isfinite(h) || w <= 2.0 || h <= 2.0) {
+        if (_clearMaterial.superview) [_clearMaterial removeFromSuperview];
         [self ln_deactivate];
         return;
     }
@@ -1264,8 +1290,13 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
         [CATransaction setDisableActions:YES];
         if (_rearStackLayer && !_rearStackLayer.hidden) _rearStackLayer.hidden = YES;
         if (_notificationStackDepth > 0) {
+            // Rear cards contribute only their exposed rim, never a second live backdrop.
+            if (_clearMaterial.superview) [_clearMaterial removeFromSuperview];
+            _clearRim.opacity = 0.56f;
             _clearRim.hidden = ![self ln_maskClearRearRim:bounds];
         } else {
+            [self ln_updateClearMaterialInBounds:bounds radius:radius dark:isDark];
+            if (_clearRim.opacity != 1.0f) _clearRim.opacity = 1.0f;
             if (_clearRim.mask) _clearRim.mask = nil;
             if (_clearRim.hidden) _clearRim.hidden = NO;
             if (self.layer.shadowPath != _bannerShadowPath.CGPath) self.layer.shadowPath = _bannerShadowPath.CGPath;

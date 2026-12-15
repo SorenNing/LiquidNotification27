@@ -325,8 +325,8 @@ static void LNReviveOverlayIfVisible(LNGlassPlatterView *overlay) {
 static void LNApplyDepthToEntry(LNStackRegistration *entry, LNGlassPlatterView *overlay, NSUInteger depth) {
     if (!entry || !overlay) return;
     NSUInteger clamped = MIN(depth, (NSUInteger)2);
-    overlay.notificationStackDepth = clamped;
     LNApplyRearStackContent(entry, overlay, clamped);
+    overlay.notificationStackDepth = clamped;
 }
 
 static UIView *LNAncestorWithClass(UIView *view, NSString *name) {
@@ -540,27 +540,23 @@ static void LNApplyRearStackContent(LNStackRegistration *entry, LNGlassPlatterVi
         LNRestoreRearStackContent(entry);
         return;
     }
-    UIView *platter = entry.platter;
-    UIView *shortLook = entry.shortLook;
+    UIView *cell = entry.cell;
     UIView *material = entry.material;
+    if (!cell || !overlay.superview || ![overlay isDescendantOfView:cell]) return;
     if (!entry.dimmedViews) entry.dimmedViews = [NSHashTable weakObjectsHashTable];
 
-    // Fade foreground content views inside rear stacked cards so text/avatars/timestamps
-    // never bleed through the front card's transparent liquid glass. Never hide platter/overlay.
+    // Preserve the material/overlay ancestry, not just the two immediate containers.
+    // Foreground branches can be siblings of wrappers between the platter and cell.
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    UIView *containers[2] = { shortLook, platter };
-    for (int i = 0; i < 2; ++i) {
-        UIView *container = containers[i];
-        if (!container) continue;
-        for (UIView *child in container.subviews) {
-            if (child == material || child == overlay || child == platter) continue;
-            if (overlay && [overlay isDescendantOfView:child]) continue;
-            if (platter && [platter isDescendantOfView:child]) continue;
+    for (UIView *branch = overlay; branch && branch != cell; branch = branch.superview) {
+        UIView *parent = branch.superview;
+        for (UIView *child in parent.subviews) {
+            if (child == branch || child == material) continue;
             if (!objc_getAssociatedObject(child, LNStackOrigAlphaKey)) {
                 objc_setAssociatedObject(child, LNStackOrigAlphaKey, @(child.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
-            if (child.alpha > 0.001) child.alpha = 0.0;
+            if (child.alpha != 0.0) child.alpha = 0.0;
             [entry.dimmedViews addObject:child];
         }
     }
@@ -645,8 +641,8 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
                 CGRect fb = frontOverlay.bounds;
                 CGFloat r = frontOverlay.glassCornerRadius;
                 if (!isfinite(r) || r <= 0) r = MIN(fb.size.width, fb.size.height) * 0.24;
-                CGRect silhouette = CGRectInset(fb, -0.5, -0.5);
-                r = MIN(r + 0.5, MIN(silhouette.size.width, silhouette.size.height) * 0.5);
+                CGRect silhouette = CGRectInset(fb, -1.25, -1.25);
+                r = MIN(r + 1.25, MIN(silhouette.size.width, silhouette.size.height) * 0.5);
                 CGPoint o = [frontOverlay convertPoint:CGPointZero toView:rearOverlay];
                 CGPoint x = [frontOverlay convertPoint:CGPointMake(1, 0) toView:rearOverlay];
                 CGPoint y = [frontOverlay convertPoint:CGPointMake(0, 1) toView:rearOverlay];

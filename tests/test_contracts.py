@@ -31,7 +31,7 @@ def main():
     ctrl = dict(line.split(': ', 1) for line in (P / 'control').read_text().splitlines() if ': ' in line)
     assert ctrl['Package'] == cfg['package'] == 'com.ning.liquidnotification'
     assert ctrl['Name'] == cfg['displayName'] == 'Notification 27'
-    assert ctrl['Version'] == cfg['version'] == '0.1.7'
+    assert ctrl['Version'] == cfg['version'] == '0.1.8'
     assert ctrl['Author'] == 'Ning' and ctrl['Maintainer'] == 'Ning'
     assert ctrl['Conflicts'] == 'com.ning.notificationplatterglass'
     assert 'preferenceloader' in ctrl['Depends']
@@ -70,7 +70,7 @@ def main():
     assert 'MatchesSurfaceBoundsPairAt' in backboard_render, 'World-origin bounds calibration required'
     assert 'LNTheseusRenderMappedWithPrefs' in backboard_render, 'Single-pass prevalidated Metal render required'
     assert 'notify_register_dispatch' in backboard_render and 'gPrefsGeneration' in backboard_render
-    assert '@"version": @"0.1.7"' in backboard_render
+    assert '@"version": @"0.1.8"' in backboard_render
 
     platter_view = (P / 'src/LNGlassPlatterView.mm').read_text()
     assert 'LNSetIfChanged(layer, @"ignoresScreenClip", @NO)' in platter_view
@@ -111,8 +111,8 @@ def main():
     # Native system Settings bundle contracts (pure PSListController, 17 titled sliders, 0..100 default 50, zero icons)
     info = plistlib.loads((P / 'prefs/Resources/Info.plist').read_bytes())
     assert info['CFBundleExecutable'] == 'LiquidNotificationPrefs'
-    assert info['CFBundleShortVersionString'] == '0.1.7'
-    assert info['CFBundleVersion'] == '0.1.7'
+    assert info['CFBundleShortVersionString'] == '0.1.8'
+    assert info['CFBundleVersion'] == '0.1.8'
     assert info['NSPrincipalClass'] == 'LNPrefsController'
 
     entry = plistlib.loads((P / 'prefs/Notification27.plist').read_bytes())['entry']
@@ -181,8 +181,14 @@ def main():
     assert '_backdropView.hidden = transparentGlass || _notificationStackDepth > 0;' in glass
     assert 'CGPathCreateCopyBySubtractingPath(visible, cover.CGPath, false)' in glass
     assert 'ln_setClearStackCoverPaths:' in hooks
+    material = glass.split('- (void)ln_updateClearMaterialInBounds:', 1)[1].split('\n}', 1)[0]
+    assert 'UIBlurEffectStyleSystemUltraThinMaterialDark' in material and 'UIBlurEffectStyleSystemUltraThinMaterialLight' in material
+    assert '_clearMaterial.backgroundColor = UIColor.clearColor;' in material
+    assert 'if (_clearMaterial.superview) [_clearMaterial removeFromSuperview];' in glass
+    assert 'branch != cell; branch = branch.superview' in hooks
+    assert hooks.index('LNApplyRearStackContent(entry, overlay, clamped);') < hooks.index('overlay.notificationStackDepth = clamped;')
     assert '_clearRim.mask = nil;' in glass
-    print('CONTRACTS OK: Notification 27 0.1.7 transparent banners and masked transparent stacks')
+    print('CONTRACTS OK: Notification 27 0.1.8 transparent banners and masked transparent stacks')
 
 
 if __name__ == '__main__':

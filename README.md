@@ -1,6 +1,10 @@
-# Notification 27 (`LiquidNotification27`) 0.1.7
+# Notification 27 (`LiquidNotification27`) 0.1.8
 
 Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for crystal-clear glass, native dark-wallpaper text contrast, zero-false-positive grouped stacks, and ultra-low GPU/CPU/power overhead.
+
+## 0.1.8 Restore GlassPlatter Material and Isolate Folded Rear Cards
+
+Floating banners and ordinary front/expanded cards use system ultra-thin live blur under the GlassPlatter rim, without a custom fill. Rear cards do not attach a blur view or draw a shadow; they keep only their clipped exposed rim. Rear foreground isolation covers the hierarchy up to the list cell and restores saved alpha on expansion or removal. Live Activities and action controls are unchanged.
 
 ## 0.1.7 Transparent GlassPlatter for Notification List Cards
 

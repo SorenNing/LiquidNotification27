@@ -49,7 +49,7 @@ public final class GlassPlatterView: UIView {
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > bounds.height, bounds.height > 2 else { return }
+        guard bounds.width > 2, bounds.height > 2 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         platter.frame = bounds

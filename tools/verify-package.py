@@ -100,80 +100,35 @@ def verify(deb, scheme):
     control = dict(line.split(': ', 1) for line in controls['control'].decode().splitlines() if line)
     require(control.get('Architecture') == ('iphoneos-arm64' if scheme == 'rootless' else 'iphoneos-arm64e'), 'Wrong architecture')
     require(control.get('Name') == 'Notification 27' and control.get('Package') == 'com.ning.liquidnotification', 'Wrong package identity')
-    require(control.get('Author') == 'Ning' and control.get('Maintainer') == 'Ning', 'Wrong authorship')
-    require(control.get('Conflicts') == 'com.ning.notificationplatterglass', 'Missing Conflicts guard')
-    require('Icon' not in control, 'Package control must not include Icon')
-    require('preferenceloader' in control.get('Depends', ''), 'Missing preferenceloader dependency')
-    require(int(control.get('Installed-Size', '0')) > 0, 'Missing Installed-Size')
-    require(('roothide (>= 0.0.1)' in control['Depends']) == (scheme == 'roothide'), 'Wrong runtime dependency')
-
+    require(control.get('Author') == 'Ning&Vadim Drobinin' and control.get('Maintainer') == 'Ning', 'Wrong authorship')
+    require(control.get('Version') == '0.1.9', 'Wrong version')
+    require(control.get('Conflicts') == 'com.ning.notificationplatterglass', 'Missing conflict guard')
+    depends = 'mobilesubstrate, firmware (>= 17.0)' + (', roothide (>= 0.0.1)' if scheme == 'roothide' else '')
+    require(control.get('Depends') == depends and int(control.get('Installed-Size', '0')) > 0, 'Wrong dependencies or size')
     prefix = 'var/jb/' if scheme == 'rootless' else ''
-    base = prefix + 'Library/MobileSubstrate/DynamicLibraries/'
-    pb = prefix + 'Library/PreferenceBundles/LiquidNotificationPrefs.bundle/'
-    pl = prefix + 'Library/PreferenceLoader/Preferences/'
+    base = prefix + 'Library/MobileSubstrate/DynamicLibraries/LiquidNotification'
     docs = prefix + 'usr/share/doc/com.ning.liquidnotification/'
-    expected = {base + n + e for n in ('LiquidNotification', 'LiquidNotificationBackboard') for e in ('.dylib', '.plist')}
-    expected |= {pb + n for n in ('LiquidNotificationPrefs', 'Info.plist', 'Root.plist', '_CodeSignature/CodeResources')}
-    expected.add(pl + 'Notification27.plist')
-    expected |= {docs + n for n in ('NOTICE', 'Theseus-LICENSE', 'Theseus-NOTICE')}
-    if scheme == 'roothide':
-        expected.add(docs + 'RootHide-LICENSE')
-    require(set(files) == expected, 'Unexpected/missing package payload paths')
-    require(not any(name.lower().endswith('.png') for name in files), 'No PNG icons allowed in package')
-    md5 = {line.split('  ', 1)[1]: line.split('  ', 1)[0] for line in controls['md5sums'].decode().splitlines()}
-    require(set(md5) == set(files), 'Incomplete md5sums')
-    require(all(hashlib.md5(data).hexdigest() == md5[name] for name, data in files.items()), 'Payload hash mismatch')
-
-    # Verify PreferenceLoader & Root.plist invariants
-    entry_plist = plistlib.loads(files[pl + 'Notification27.plist'])
-    require('icon' not in entry_plist.get('entry', {}), 'PreferenceLoader entry must have no icon')
-    require(entry_plist.get('entry', {}).get('detail') == 'LNPrefsController', 'Wrong PreferenceLoader detail class')
-    root_plist = plistlib.loads(files[pb + 'Root.plist'])
-    items = root_plist.get('items', [])
-    sliders = []
-    for idx, item in enumerate(items):
-        require('icon' not in item, 'Root.plist item must not include icon')
-        if item.get('cell') == 'PSSliderCell':
-            require(idx > 0 and items[idx - 1].get('cell') == 'PSStaticTextCell' and items[idx - 1].get('label'),
-                    f'Slider missing preceding PSStaticTextCell title: {item.get("key")}')
-            require(item.get('min') == 0 and item.get('max') == 100 and item.get('default') == 50,
-                    f'Slider bounds/default mismatch: {item.get("key")}')
-            require(item.get('showValue') is True, f'Slider missing showValue: {item.get("key")}')
-            sliders.append(item.get('key'))
-    require(len(sliders) == 17, f'Expected 17 sliders, found {len(sliders)}')
-
-    bins = []
+    path = base + '.dylib'
+    expected = {path, base + '.plist', docs + 'NOTICE', docs + 'GlassPlatter-LICENSE'}
+    if scheme == 'roothide': expected.add(docs + 'RootHide-LICENSE')
+    require(set(files) == expected, 'Unexpected package payload')
+    md5 = dict((k,v) for v,k in (line.split('  ', 1) for line in controls['md5sums'].decode().splitlines()))
+    require(md5 == {k:hashlib.md5(v).hexdigest() for k,v in files.items()}, 'Payload hash mismatch')
+    require(plistlib.loads(files[base + '.plist']) == {'Filter': {'Bundles': ['com.apple.springboard']}}, 'Wrong process filter')
+    require(modes[path] & 0o111, 'Dylib not executable')
+    binary = files[path]
+    require(b'LNCreateGlassPlatter' in binary and b'GlassPlatterView' in binary, 'Missing original GlassPlatter bridge')
+    for marker in (b'configureStackDimming', b'ln_setClearStackCoverPaths', b'LiquidNotificationBackboard'):
+        require(marker not in binary, 'Legacy logic present')
+    info = macho(binary, scheme)
     require(platform.system() == 'Darwin', 'Strict codesign verification requires macOS')
     with tempfile.TemporaryDirectory(prefix='ln-verify-') as temp:
-        for name, bundle in [('LiquidNotification', 'com.apple.springboard'), ('LiquidNotificationBackboard', 'com.apple.backboardd')]:
-            path = base + name + '.dylib'
-            require(modes[path] & 0o111, 'Dylib not executable')
-            info = macho(files[path], scheme, expected_filetype=6)
-            require(plistlib.loads(files[base + name + '.plist']) == {'Filter': {'Bundles': [bundle]}}, 'Wrong injection filter')
-            target = Path(temp) / (name + '.dylib')
-            target.write_bytes(files[path])
-            result = subprocess.run(['codesign', '--verify', '--strict', '--verbose=4', str(target)], capture_output=True, text=True)
-            require(result.returncode == 0, 'codesign strict verification failed: ' + result.stderr)
-            info.update({'path': path, 'sha256': digest(files[path]), 'codesignStrictPassed': True})
-            bins.append(info)
-
-        # Verify PreferenceBundle Mach-O and strict bundle codesign
-        prefs_bin_path = pb + 'LiquidNotificationPrefs'
-        require(modes[prefs_bin_path] & 0o111, 'Prefs bundle binary not executable')
-        require(b'_OBJC_IVAR_$_PSListController._specifiers' not in files[prefs_bin_path],
-                'Prefs binary must not link PSListController._specifiers ivar')
-        prefs_info = macho(files[prefs_bin_path], scheme, expected_filetype=8)
-        bundle_dir = Path(temp) / 'LiquidNotificationPrefs.bundle'
-        (bundle_dir / '_CodeSignature').mkdir(parents=True)
-        for rel in ('LiquidNotificationPrefs', 'Info.plist', 'Root.plist', '_CodeSignature/CodeResources'):
-            dst = bundle_dir / rel
-            dst.write_bytes(files[pb + rel])
-            if rel == 'LiquidNotificationPrefs':
-                dst.chmod(0o755)
-        result = subprocess.run(['codesign', '--verify', '--strict', '--verbose=4', str(bundle_dir)], capture_output=True, text=True)
-        require(result.returncode == 0, 'Prefs bundle codesign strict verification failed: ' + result.stderr)
-        prefs_info.update({'path': prefs_bin_path, 'sha256': digest(files[prefs_bin_path]), 'codesignStrictPassed': True})
-        bins.append(prefs_info)
+        target = Path(temp) / 'LiquidNotification.dylib'
+        target.write_bytes(binary)
+        result = subprocess.run(['codesign', '--verify', '--strict', '--verbose=4', str(target)], capture_output=True, text=True)
+        require(result.returncode == 0, 'codesign strict verification failed: ' + result.stderr)
+    info.update({'path': path, 'sha256': digest(binary), 'codesignStrictPassed': True})
+    bins = [info]
     report = {
         'scheme': scheme,
         'deb': deb.name,

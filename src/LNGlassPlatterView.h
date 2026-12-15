@@ -29,9 +29,10 @@ void LNRestoreWallpaperContrastForView(UIView * _Nullable view);
 @interface LNGlassPlatterView : UIView
 @property(nonatomic) CGFloat glassCornerRadius;
 @property(nonatomic) BOOL continuousCapsule;
-@property(nonatomic) BOOL transparentBanner;
+@property(nonatomic) BOOL transparentGlass;
 @property(nonatomic) NSUInteger notificationStackDepth;
 @property(nonatomic) BOOL viewportCulled;
+- (void)ln_setClearStackCoverPaths:(NSArray<UIBezierPath *> *)paths;
 - (void)ln_setRearStackCutoutRect:(CGRect)cutoutRect cornerRadius:(CGFloat)cornerRadius;
 - (void)ln_refreshGeometry;
 - (void)ln_deactivate;

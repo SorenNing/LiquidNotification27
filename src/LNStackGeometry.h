@@ -27,8 +27,8 @@ static inline bool LNStackCoversRear(LNStackRect front, LNStackRect rear) {
     if (fabs(deltaX) > fmax(4.0, width * 0.06) ||
         rear.width < front.width * 0.72 ||
         rear.width > front.width * 1.05 ||
-        tail <= 1.0 ||
-        tail > fmin(48.0, height * 0.65)) {
+        tail < -height * 0.65 ||
+        tail > fmax(fmin(48.0, height * 0.65), rear.height - front.height + 36.0)) {
         return false;
     }
 

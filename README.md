@@ -1,6 +1,10 @@
-# Notification 27 (`LiquidNotification27`) 0.1.6
+# Notification 27 (`LiquidNotification27`) 0.1.7
 
 Full replacement of iOS 17 SpringBoard notification, banner, Live Activity, Focus summary, and lock-screen action glass with the **Folder 27 (`LiquidFolder 0.1.15`)** real Metal `backboardd` liquid glass pipeline (`Theseus Clear` + dynamic edge contour/glow/refraction/blur/shadow controls), tuned for crystal-clear glass, native dark-wallpaper text contrast, zero-false-positive grouped stacks, and ultra-low GPU/CPU/power overhead.
+
+## 0.1.7 Transparent GlassPlatter for Notification List Cards
+
+The floating-banner material also applies to ordinary Lock Screen and Notification Center short looks. Folded rear cards hide their content and draw only the parts of their transparent rim outside the front card. Stack recognition uses visible geometry and drawing order rather than relying on the list reporting a grouped state. Expanded cards recover their content and unmasked rim. Live Activities, action buttons and summary surfaces are unchanged.
 
 ## 0.1.6 Transparent GlassPlatter for Floating Banners
 

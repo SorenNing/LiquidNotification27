@@ -19,6 +19,7 @@
 @interface LNGlassPlatterView (LNPrefsInternal)
 - (void)ln_applyShadowPrefs;
 - (void)ln_reloadPrefs;
+- (void)ln_updateBannerWithBounds:(CGRect)bounds radius:(CGFloat)radius dark:(BOOL)dark;
 @end
 
 static bool LNUsedSlots[LN_NOTIF_MAX_SLOTS] = {};
@@ -718,8 +719,13 @@ void LNRegisterBackboardStateChangeCallback(dispatch_block_t callback) {
 
 @interface LNGlassPlatterView ()
 @property(nonatomic, strong) LNBackdropView *backdropView;
+@property(nonatomic, strong) CALayer *clearRim;
+@property(nonatomic, copy) NSArray<UIBezierPath *> *clearCoverPaths;
+@property(nonatomic) CGRect clearMaskFrame;
+@property(nonatomic, strong) CAShapeLayer *clearMask;
 @property(nonatomic, strong) CALayer *bannerShade;
 @property(nonatomic, strong) CALayer *bannerGlow;
+@property(nonatomic, strong) UIBezierPath *bannerShadowPath;
 @property(nonatomic) CGRect bannerFrame;
 @property(nonatomic) CGFloat bannerRadius;
 @property(nonatomic) CGFloat bannerScale;
@@ -847,7 +853,7 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
 }
 
 - (void)ln_applyShadowPrefs {
-    if (_transparentBanner) {
+    if (_transparentGlass && _notificationStackDepth == 0) {
         self.layer.shadowOpacity = LN_BR_SHADOW_OPACITY;
         self.layer.shadowRadius = LN_BR_SHADOW_SIGMA;
         self.layer.shadowOffset = CGSizeMake(0, LN_BR_SHADOW_OFFSET);
@@ -900,13 +906,48 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     }
 }
 
+- (void)ln_setClearStackCoverPaths:(NSArray<UIBezierPath *> *)paths {
+    BOOL equal = paths.count == _clearCoverPaths.count;
+    for (NSUInteger i = 0; equal && i < paths.count; ++i)
+        equal = CGPathEqualToPath(paths[i].CGPath, _clearCoverPaths[i].CGPath);
+    if (equal) return;
+    _clearCoverPaths = [paths copy];
+    _clearMaskFrame = CGRectNull;
+    if (_notificationStackDepth > 0) [self ln_refreshGeometry];
+}
+
+- (BOOL)ln_maskClearRearRim:(CGRect)bounds {
+    if (!_clearCoverPaths.count) return NO;
+    CGRect frame = CGRectInset(bounds, -1.0, -1.0);
+    if (_clearRim.mask == _clearMask && _clearMask && CGRectEqualToRect(frame, _clearMaskFrame)) return YES;
+    CGPathRef visible = CGPathCreateWithRect(frame, NULL);
+    // Successive subtraction removes the union; overlapping holes must not cancel.
+    for (UIBezierPath *cover in _clearCoverPaths) {
+        if (!visible) break;
+        CGPathRef next = CGPathCreateCopyBySubtractingPath(visible, cover.CGPath, false);
+        CGPathRelease(visible);
+        visible = next;
+    }
+    if (!visible) return NO;
+    if (!_clearMask) _clearMask = [CAShapeLayer layer];
+    _clearMask.frame = frame;
+    _clearMask.bounds = frame;
+    _clearMask.fillColor = UIColor.blackColor.CGColor;
+    _clearMask.path = visible;
+    CGPathRelease(visible);
+    _clearRim.mask = _clearMask;
+    _clearMaskFrame = frame;
+    return YES;
+}
+
 - (void)ln_updateRearStackMaskWithBounds:(CGRect)bounds {
-    if (!_rearStackLayer) return;
+    CALayer *target = _rearStackLayer;
+    if (!target) return;
     if (CGRectIsNull(_rearCutoutRect) || CGRectIsEmpty(_rearCutoutRect)) {
-        if (_rearStackLayer.mask) {
+        if (target.mask) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            _rearStackLayer.mask = nil;
+            target.mask = nil;
             [CATransaction commit];
         }
         _lastRearMaskBounds = CGRectNull;
@@ -914,7 +955,7 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
         _lastRearMaskRadius = -1.0;
         return;
     }
-    if (_rearStackLayer.mask == _rearMaskLayer &&
+    if (target.mask == _rearMaskLayer &&
         CGRectEqualToRect(_lastRearMaskBounds, bounds) &&
         !CGRectIsNull(_lastRearMaskCutout) &&
         fabs(_lastRearMaskCutout.origin.x - _rearCutoutRect.origin.x) <= 0.25 &&
@@ -932,10 +973,10 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     // Inset the front-card cutout slightly by 0.5pt to avoid 1px antialiased seam along the front rim.
     CGRect hole = CGRectInset(_rearCutoutRect, 0.5, 0.5);
     if (hole.size.width <= 1.0 || hole.size.height <= 1.0) {
-        if (_rearStackLayer.mask) {
+        if (target.mask) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            _rearStackLayer.mask = nil;
+            target.mask = nil;
             [CATransaction commit];
         }
         return;
@@ -949,7 +990,7 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     [CATransaction setDisableActions:YES];
     _rearMaskLayer.frame = bounds;
     _rearMaskLayer.path = maskPath.CGPath;
-    if (_rearStackLayer.mask != _rearMaskLayer) _rearStackLayer.mask = _rearMaskLayer;
+    if (target.mask != _rearMaskLayer) target.mask = _rearMaskLayer;
     [CATransaction commit];
     _lastRearMaskBounds = bounds;
     _lastRearMaskCutout = _rearCutoutRect;
@@ -1021,7 +1062,9 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
             _rearStackLayer.mask = nil;
             _rearStackLayer.hidden = YES;
         }
-        _backdropView.hidden = NO;
+        _clearRim.mask = nil;
+        _clearCoverPaths = nil;
+        _backdropView.hidden = _transparentGlass;
         [self ln_applyShadowPrefs];
         [CATransaction commit];
     } else {
@@ -1143,15 +1186,16 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     }
 }
 
-- (void)setTransparentBanner:(BOOL)transparentBanner {
-    if (_transparentBanner == transparentBanner) return;
+- (void)setTransparentGlass:(BOOL)transparentGlass {
+    if (_transparentGlass == transparentGlass) return;
     [self ln_deactivate];
-    _transparentBanner = transparentBanner;
+    _transparentGlass = transparentGlass;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _bannerShade.hidden = !transparentBanner;
-    _bannerGlow.hidden = !transparentBanner;
-    _backdropView.hidden = transparentBanner || _notificationStackDepth > 0;
+    _clearRim.hidden = !transparentGlass;
+    _clearRim.mask = nil;
+    _rearStackLayer.mask = nil;
+    _backdropView.hidden = transparentGlass || _notificationStackDepth > 0;
     self.layer.shadowPath = NULL;
     _lastShadowBounds = CGRectNull;
     [self ln_applyShadowPrefs];
@@ -1164,23 +1208,27 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     if (!isfinite(scale) || scale <= 0 || scale > 4) scale = 2;
     CGRect frame = CGRectInset(bounds, -1, -1);
     if (_bannerShade && CGRectEqualToRect(frame, _bannerFrame) && radius == _bannerRadius &&
-        scale == _bannerScale && dark == _bannerDark && self.layer.shadowPath) return;
+        scale == _bannerScale && dark == _bannerDark) return;
     NSArray *images = LNBannerRimImages(frame.size, radius, scale, dark);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (!_bannerShade) {
+        _clearRim = [CALayer layer];
+        [self.layer addSublayer:_clearRim];
         _bannerShade = [CALayer layer];
         _bannerGlow = [CALayer layer];
         _bannerGlow.compositingFilter = @"plusL";
-        [self.layer addSublayer:_bannerShade];
-        [self.layer addSublayer:_bannerGlow];
+        [_clearRim addSublayer:_bannerShade];
+        [_clearRim addSublayer:_bannerGlow];
     }
+    _clearRim.frame = bounds;
+    _clearRim.bounds = bounds;
     _bannerShade.frame = _bannerGlow.frame = frame;
     _bannerShade.contentsScale = _bannerGlow.contentsScale = scale;
     _bannerShade.contents = images.count == 2 ? images[0] : nil;
     _bannerGlow.contents = images.count == 2 ? images[1] : nil;
     CGRect body = CGRectInset(bounds, LN_BR_SIDE_INSET + LN_BR_BODY_INSET, LN_BR_BODY_INSET - LN_BR_OUTSET);
-    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:MAX(0, radius-LN_BR_BODY_INSET)].CGPath;
+    _bannerShadowPath = [UIBezierPath bezierPathWithRoundedRect:body cornerRadius:MAX(0, radius-LN_BR_BODY_INSET)];
     _bannerFrame = frame;
     _bannerRadius = radius;
     _bannerScale = scale;
@@ -1210,8 +1258,19 @@ static NSArray *LNBannerRimImages(CGSize size, CGFloat radius, CGFloat scale, BO
     if (radius > halfShort) radius = halfShort;
 
     BOOL isDark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
-    if (_transparentBanner && _notificationStackDepth == 0) {
+    if (_transparentGlass) {
         [self ln_updateBannerWithBounds:bounds radius:radius dark:isDark];
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (_rearStackLayer && !_rearStackLayer.hidden) _rearStackLayer.hidden = YES;
+        if (_notificationStackDepth > 0) {
+            _clearRim.hidden = ![self ln_maskClearRearRim:bounds];
+        } else {
+            if (_clearRim.mask) _clearRim.mask = nil;
+            if (_clearRim.hidden) _clearRim.hidden = NO;
+            if (self.layer.shadowPath != _bannerShadowPath.CGPath) self.layer.shadowPath = _bannerShadowPath.CGPath;
+        }
+        [CATransaction commit];
         return;
     }
     if (_notificationStackDepth > 0) {

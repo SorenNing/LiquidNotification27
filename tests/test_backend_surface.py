@@ -183,6 +183,9 @@ int main(void) {
     assert(LNStackCoversRear(rear1, rear2));
     assert(!LNStackCoversRear(front, nextCard));
     assert(!LNStackCoversRear(rear1, front));
+    assert(LNStackCoversRear(front, (LNStackRect){14, 400, 402, 80}));
+    assert(LNStackCoversRear(front, (LNStackRect){18, 391, 394, 110}));
+    assert(!LNStackCoversRear(front, (LNStackRect){14, 466, 402, 80}));
 
     printf("BACKEND SURFACE, IPC, STACK GEOMETRY & 17-SLIDER PREFS OK\n");
     return 0;

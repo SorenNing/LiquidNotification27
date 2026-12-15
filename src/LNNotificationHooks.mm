@@ -81,7 +81,6 @@ static NSUInteger LNScanGeneration = 0;
 
 // Forward declarations for all static helpers
 static id LNReadObjectGetter(id target, const char *name);
-static BOOL LNReadBoolGetter(id target, const char *name, BOOL fallback);
 static void LNSetMaterialBackdropLayerPaused(CALayer *layer, BOOL paused, unsigned depth);
 static void LNSetMaterialBackdropPaused(UIView *material, BOOL paused);
 static void LNProbeLegibilityFromList(UIView *list);
@@ -152,17 +151,6 @@ static id LNReadObjectGetter(id target, const char *name) {
     method_getReturnType(method, ret, sizeof(ret));
     if (ret[0] != '@') return nil;
     return ((id (*)(id, SEL))objc_msgSend)(target, sel);
-}
-
-static BOOL LNReadBoolGetter(id target, const char *name, BOOL fallback) {
-    if (!target || !name) return fallback;
-    SEL sel = sel_registerName(name);
-    Method method = class_getInstanceMethod(object_getClass(target), sel);
-    if (!method || method_getNumberOfArguments(method) != 2) return fallback;
-    char ret[16] = {0};
-    method_getReturnType(method, ret, sizeof(ret));
-    if (ret[0] != 'B' && ret[0] != 'c') return fallback;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(target, sel);
 }
 
 static void LNSetMaterialBackdropLayerPaused(CALayer *layer, BOOL paused, unsigned depth) {
@@ -427,6 +415,22 @@ static BOOL LNIsTransparentBannerHost(UIView *platter) {
     return shortLook && dimmable;
 }
 
+static BOOL LNUsesTransparentGlass(UIView *material, UIView *platter) {
+    const char *name = platter ? class_getName([platter class]) : NULL;
+    if (!name || strcmp(name, "PLPlatterView") != 0) return NO;
+    if (material.superview == platter && LNIsTransparentBannerHost(platter)) return YES;
+    BOOL cell = NO, shortLook = NO, list = NO;
+    for (UIView *node = platter.superview; node; node = node.superview) {
+        const char *cls = class_getName([node class]);
+        if (!cls) continue;
+        if (strcmp(cls, "NCNotificationListSupplementaryHostingView") == 0) return NO;
+        if (strcmp(cls, "NCNotificationListCell") == 0) cell = YES;
+        if (strcmp(cls, "NCNotificationShortLookView") == 0) shortLook = YES;
+        if (LNStackListClass && [node isKindOfClass:LNStackListClass]) list = YES;
+    }
+    return cell && shortLook && list;
+}
+
 static BOOL LNIsTargetPlatter(UIView *platter) {
     const char *selfCls = platter ? class_getName([platter class]) : NULL;
     if (selfCls && strcmp(selfCls, "NCNotificationSummaryPlatterView") == 0)
@@ -478,10 +482,11 @@ static BOOL LNIsTargetMaterial(UIView *view) {
 
 static UIView *LNStackListForCell(UIView *cell) {
     if (!LNStackListClass) return nil;
+    UIView *outerList = nil;
     for (UIView *view = cell.superview; view; view = view.superview) {
-        if ([view isKindOfClass:LNStackListClass]) return view;
+        if ([view isKindOfClass:LNStackListClass]) outerList = view;
     }
-    return nil;
+    return outerList;
 }
 
 static BOOL LNStackViewVisible(UIView *view, UIView *list) {
@@ -567,19 +572,9 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
     state.refreshPending = NO;
     if (!state.cards.count) return;
     NSArray<LNGlassPlatterView *> *cards = state.cards.allObjects;
-    BOOL grouped = LNReadBoolGetter(list, "isGrouped", NO);
-    if (!grouped) {
-        // Expanded / ungrouped list: O(N) immediate reset, zero convertRect overhead.
-        for (LNGlassPlatterView *overlay in cards) {
-            LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
-            if (entry) LNApplyDepthToEntry(entry, overlay, 0);
-            else overlay.notificationStackDepth = 0;
-        }
-        return;
-    }
     UIWindow *window = list.window;
     CGRect visibleBounds = window ? CGRectIntersection(list.bounds, [window convertRect:window.bounds toView:list]) : CGRectNull;
-    enum { kMaxVisibleStackCards = 32 };
+    enum { kMaxVisibleStackCards = 64 };
     LNGlassPlatterView *__strong visibleOverlays[kMaxVisibleStackCards] = {nil};
     LNStackRegistration *__strong visibleEntries[kMaxVisibleStackCards] = {nil};
     UIView *__strong visibleCells[kMaxVisibleStackCards] = {nil};
@@ -636,12 +631,32 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
         UIView *firstCoveringCell = nil;
         CGRect cutoutLocal = CGRectNull;
         CGFloat cutoutRadius = 0.0;
+        NSMutableArray<UIBezierPath *> *coverPaths = nil;
         for (NSUInteger front = 0; front < count; ++front) {
+            if (visibleRects[front].y >= visibleRects[rear].y + visibleRects[rear].height ||
+                visibleRects[rear].y >= visibleRects[front].y + visibleRects[front].height) continue;
             UIView *frontCell = visibleCells[front];
             if (frontCell == visibleCells[rear] || frontCell == firstCoveringCell) continue;
             if (!LNStackCoversRear(visibleRects[front], visibleRects[rear]) ||
                 !LNStackCellDrawsAbove(frontCell, visibleCells[rear], list)) continue;
             LNGlassPlatterView *frontOverlay = visibleOverlays[front];
+            if (visibleOverlays[rear].transparentGlass) {
+                UIView *rearOverlay = visibleOverlays[rear];
+                CGRect fb = frontOverlay.bounds;
+                CGFloat r = frontOverlay.glassCornerRadius;
+                if (!isfinite(r) || r <= 0) r = MIN(fb.size.width, fb.size.height) * 0.24;
+                CGRect silhouette = CGRectInset(fb, -0.5, -0.5);
+                r = MIN(r + 0.5, MIN(silhouette.size.width, silhouette.size.height) * 0.5);
+                CGPoint o = [frontOverlay convertPoint:CGPointZero toView:rearOverlay];
+                CGPoint x = [frontOverlay convertPoint:CGPointMake(1, 0) toView:rearOverlay];
+                CGPoint y = [frontOverlay convertPoint:CGPointMake(0, 1) toView:rearOverlay];
+                if (isfinite(o.x) && isfinite(o.y) && isfinite(x.x) && isfinite(x.y) && isfinite(y.x) && isfinite(y.y)) {
+                    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:silhouette cornerRadius:r];
+                    [path applyTransform:CGAffineTransformMake(x.x-o.x, x.y-o.y, y.x-o.x, y.y-o.y, o.x, o.y)];
+                    if (!coverPaths) coverPaths = [NSMutableArray arrayWithCapacity:2];
+                    [coverPaths addObject:path];
+                }
+            }
             CGRect frontInRear = [frontOverlay convertRect:frontOverlay.bounds toView:visibleOverlays[rear]];
             if (!CGRectIsEmpty(frontInRear)) {
                 cutoutLocal = CGRectIsNull(cutoutLocal) ? frontInRear : CGRectUnion(cutoutLocal, frontInRear);
@@ -649,12 +664,15 @@ static void LNRefreshStackList(UIView *list, LNStackListState *state) {
                 if (r > cutoutRadius) cutoutRadius = r;
             }
             firstCoveringCell = frontCell;
-            if (++depth == 2) break;
+            depth = MIN(depth + 1, (NSUInteger)2);
+            if (depth == 2 && !visibleOverlays[rear].transparentGlass) break;
         }
-        LNApplyDepthToEntry(visibleEntries[rear], visibleOverlays[rear], depth);
-        if (depth > 0) {
+        if (depth > 0 && visibleOverlays[rear].transparentGlass) {
+            [visibleOverlays[rear] ln_setClearStackCoverPaths:coverPaths ?: @[]];
+        } else if (depth > 0) {
             [visibleOverlays[rear] ln_setRearStackCutoutRect:cutoutLocal cornerRadius:cutoutRadius];
         }
+        LNApplyDepthToEntry(visibleEntries[rear], visibleOverlays[rear], depth);
     }
 }
 
@@ -680,7 +698,7 @@ static void LNUntrackStackOverlay(LNGlassPlatterView *overlay) {
     objc_setAssociatedObject(overlay, LNStackRegistrationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     overlay.viewportCulled = NO;
     overlay.notificationStackDepth = 0;
-    if (list && LNReadBoolGetter(list, "isGrouped", NO)) LNScheduleStackRefresh(list);
+    if (list) LNScheduleStackRefresh(list);
 }
 
 static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatterView *overlay) {
@@ -702,11 +720,7 @@ static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatte
     LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
     if (entry && entry.list == list && entry.cell == cell && entry.material == material &&
         entry.platter == platter && entry.shortLook == shortLook) {
-        if (LNReadBoolGetter(list, "isGrouped", NO)) {
-            LNScheduleStackRefresh(list);
-        } else if (overlay.notificationStackDepth != 0 || entry.contentDimmed) {
-            LNApplyDepthToEntry(entry, overlay, 0);
-        }
+        LNScheduleStackRefresh(list);
         return;
     }
     if (entry) LNUntrackStackOverlay(overlay);
@@ -724,11 +738,7 @@ static void LNTrackStackOverlay(UIView *material, UIView *platter, LNGlassPlatte
     entry.material = material;
     objc_setAssociatedObject(overlay, LNStackRegistrationKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [state.cards addObject:overlay];
-    if (LNReadBoolGetter(list, "isGrouped", NO)) {
-        LNScheduleStackRefresh(list);
-    } else if (overlay.notificationStackDepth != 0) {
-        LNApplyDepthToEntry(entry, overlay, 0);
-    }
+    LNScheduleStackRefresh(list);
     LNScheduleViewportCulling();
 }
 
@@ -737,19 +747,7 @@ static void LNStackListLayout(id self, SEL cmd) {
     if (!NSThread.isMainThread || !LNBackboardIsReady()) return;
     UIView *list = (UIView *)self;
     LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
-    if (state && state.cards.count) {
-        if (LNReadBoolGetter(list, "isGrouped", NO)) {
-            LNScheduleStackRefresh(list);
-        } else {
-            for (LNGlassPlatterView *overlay in state.cards.allObjects) {
-                LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
-                if (overlay.notificationStackDepth != 0 || entry.contentDimmed) {
-                    if (entry) LNApplyDepthToEntry(entry, overlay, 0);
-                    else overlay.notificationStackDepth = 0;
-                }
-            }
-        }
-    }
+    if (state && state.cards.count) LNScheduleStackRefresh(list);
     if ([list isKindOfClass:UIScrollView.class]) {
         UIScrollView *sv = (UIScrollView *)list;
         CGPoint offset = sv.contentOffset;
@@ -779,15 +777,7 @@ static void LNStackListSetGroupedHook(id self, SEL cmd, BOOL grouped) {
     UIView *list = (UIView *)self;
     LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
     if (!state || !state.cards.count) return;
-    if (!grouped) {
-        for (LNGlassPlatterView *overlay in state.cards.allObjects) {
-            LNStackRegistration *entry = objc_getAssociatedObject(overlay, LNStackRegistrationKey);
-            if (entry) LNApplyDepthToEntry(entry, overlay, 0);
-            else overlay.notificationStackDepth = 0;
-        }
-    } else {
-        LNScheduleStackRefresh(list);
-    }
+    LNScheduleStackRefresh(list);
 }
 
 static void LNStackListLayoutGroupedHook(id self, SEL cmd, id view, NSUInteger index,
@@ -800,9 +790,7 @@ static void LNStackListLayoutGroupedHook(id self, SEL cmd, id view, NSUInteger i
     UIView *list = (UIView *)self;
     LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
     if (!state || !state.cards.count) return;
-    if (LNReadBoolGetter(list, "isGrouped", NO)) {
-        LNScheduleStackRefresh(list);
-    }
+    LNScheduleStackRefresh(list);
 }
 
 static void LNShortLookDimmingHook(id self, SEL cmd, CGAffineTransform transform) {
@@ -815,9 +803,7 @@ static void LNShortLookDimmingHook(id self, SEL cmd, CGAffineTransform transform
     if (!list) return;
     LNStackListState *state = objc_getAssociatedObject(list, LNStackListStateKey);
     if (!state || !state.cards.count) return;
-    if (LNReadBoolGetter(list, "isGrouped", NO)) {
-        LNScheduleStackRefresh(list);
-    }
+    LNScheduleStackRefresh(list);
 }
 
 static void LNGroupListSetLegibilityHook(id self, SEL cmd, id settings) {
@@ -901,7 +887,7 @@ static void LNUpdateMaterial(UIView *material) {
                 LNSetMaterialBackdropPaused(material, YES);
                 LNApplyContrastForMaterial(material, host);
                 LNReviveOverlayIfVisible(overlay);
-                overlay.transparentBanner = material.superview == host && LNIsTransparentBannerHost(host);
+                overlay.transparentGlass = LNUsesTransparentGlass(material, host);
                 [overlay ln_refreshGeometry];
                 LNTrackStackOverlay(material, host, overlay);
                 return;
@@ -938,7 +924,7 @@ static void LNUpdateMaterial(UIView *material) {
         LNSetMaterialBackdropPaused(material, YES);
         LNApplyContrastForMaterial(material, platterHost);
         LNReviveOverlayIfVisible(overlay);
-        overlay.transparentBanner = material.superview == platterHost && LNIsTransparentBannerHost(platterHost);
+        overlay.transparentGlass = LNUsesTransparentGlass(material, platterHost);
         [overlay ln_refreshGeometry];
         LNTrackStackOverlay(material, platterHost, overlay);
         return;
@@ -956,7 +942,7 @@ static void LNUpdateMaterial(UIView *material) {
     } else if (overlay.superview != nil && overlay.superview != parent) {
         [overlay removeFromSuperview];
     }
-    overlay.transparentBanner = material.superview == platterHost && LNIsTransparentBannerHost(platterHost);
+    overlay.transparentGlass = LNUsesTransparentGlass(material, platterHost);
     if (overlay.superview != parent || [parent.subviews indexOfObjectIdenticalTo:overlay] != overlayIndex) {
         if (overlay.superview == parent) [overlay removeFromSuperview];
         materialIndex = [parent.subviews indexOfObjectIdenticalTo:material];

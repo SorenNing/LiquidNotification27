@@ -44,7 +44,7 @@ def main():
     swift = tool('swiftc') + ['-target', arch + '-apple-ios17.0', '-sdk', sdk,
         '-swift-version', '5', '-O', '-whole-module-optimization', '-emit-library',
         '-module-name', 'LNOriginalGlassPlatter', '-Xlinker', '-install_name',
-        '-Xlinker', '@rpath/LiquidNotification.dylib']
+        '-Xlinker', '@rpath/LiquidNotification.dylib', '-lc++']
     for framework in ('Foundation', 'UIKit', 'QuartzCore', 'CoreGraphics', 'Accelerate'):
         swift += ['-framework', framework]
     if args.scheme == 'roothide':

@@ -121,14 +121,15 @@ public final class GlassPlatterView: UIView {
         let bottom: CGFloat
         switch tone {
         case .standard:
-            white = dark ? 0.04 : 1.0
-            top = dark ? 0.24 : 0.30
-            bottom = dark ? 0.29 : 0.25
+            white = dark ? 0.20 : 0.90
+            top = dark ? 0.11 : 0.21
+            bottom = dark ? 0.14 : 0.17
         case .quickIdle:
-            // White glyphs need contrast even over a very bright wallpaper.
-            white = 0.06
-            top = 0.32
-            bottom = 0.36
+            // Option A: Dark mode uses translucent dark glass; Light mode uses
+            // light translucent glass paired with dark idle glyphs.
+            white = dark ? 0.20 : 0.93
+            top = dark ? 0.14 : 0.34
+            bottom = dark ? 0.17 : 0.28
         case .quickSelected:
             // A selected flashlight uses the native active glyph.
             white = 1.0

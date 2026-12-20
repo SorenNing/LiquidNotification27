@@ -101,7 +101,7 @@ def verify(deb, scheme):
     require(control.get('Architecture') == ('iphoneos-arm64' if scheme == 'rootless' else 'iphoneos-arm64e'), 'Wrong architecture')
     require(control.get('Name') == 'Notification 27' and control.get('Package') == 'com.ning.liquidnotification', 'Wrong package identity')
     require(control.get('Author') == 'Ning&Vadim Drobinin' and control.get('Maintainer') == 'Ning', 'Wrong authorship')
-    require(control.get('Version') == '0.1.12', 'Wrong version')
+    require(control.get('Version') == '0.1.13', 'Wrong version')
     require(control.get('Conflicts') == 'com.ning.notificationplatterglass', 'Missing conflict guard')
     depends = 'mobilesubstrate, firmware (>= 17.0)' + (', roothide (>= 0.0.1)' if scheme == 'roothide' else '')
     require(control.get('Depends') == depends and int(control.get('Installed-Size', '0')) > 0, 'Wrong dependencies or size')
@@ -119,8 +119,12 @@ def verify(deb, scheme):
     binary = files[path]
     require(b'LNCreateGlassPlatter' in binary and b'LNSetGlassPlatterRadius' in binary and b'GlassPlatterView' in binary, 'Missing original GlassPlatter bridge')
     require(b'LNSetGlassPlatterTone' in binary, 'Missing separate quick-action material bridge')
-    for marker in (b'PLPlatterActionButton', b'NCClickInteractionPresentedControl', b'CSQuickActionsButton'):
-        require(marker in binary, 'Missing scoped button path')
+    for marker in (
+        b'PLPlatterActionButton', b'NCClickInteractionPresentedControl', b'CSQuickActionsButton',
+        b'CSFocusActivityIndicator', b'CSAdjunctItemView',
+        b'NCNotificationListSupplementaryHostingView', b'PLGlyphControl', b'PLExpandedPlatterView',
+    ):
+        require(marker in binary, 'Missing scoped button/platter path')
     for marker in (b'configureStackDimming', b'ln_setClearStackCoverPaths', b'LiquidNotificationBackboard'):
         require(marker not in binary, 'Legacy logic present')
     info = macho(binary, scheme)

@@ -16,7 +16,7 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
-static char I27LDQuickHiddenKey;
+static char I27LDQuickHiddenKey, I27LDQuickSizedKey;
 static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
@@ -77,6 +77,7 @@ static void I27LDNotifQuickLayout(UIView *s, SEL c);
 static void I27LDNotifQuickWindow(UIView *s, SEL c);
 static void I27LDNotifQuickTraits(UIView *s, SEL c, UITraitCollection *p);
 static void I27LDNotifQuickSetSelected(UIView *s, SEL c, BOOL selected);
+static CGFloat I27LDQuickActionsDiameter(UIView *s, SEL c);
 static void I27LDNotifHostingLayout(UIView *s, SEL c);
 static void I27LDNotifListLayout(UIView *s, SEL c);
 static void I27LDNotifRecordStackTransform(UIView *s, CGAffineTransform t);
@@ -1051,7 +1052,7 @@ typedef struct GFHooks {
 } GFHooks;
 static GFHooks GFMaterialHooks;
 static GFHooks GFNotifPlatter, GFNotifSummary, GFNotifAction, GFNotifCellAction, GFNotifToggle, GFNotifClearAll, GFNotifQuickAction;
-static IMP I27LDOrigNotifHostingLayout, I27LDOrigNotifQuickSetSelected, I27LDOrigNotifListLayout;
+static IMP I27LDOrigNotifHostingLayout, I27LDOrigNotifQuickSetSelected, I27LDOrigNotifListLayout, I27LDOrigQuickActionsDiameter;
 static IMP I27LDOrigCellDimTransform, I27LDOrigDimmableTransform, I27LDOrigShortLookTransform, I27LDOrigVCViewDimTransform;
 static IMP I27LDOrigCellSetTransform, I27LDOrigCellDidMoveToSuperview, I27LDOrigCellPrepareReuse;
 static IMP I27LDOrigDimBgSetAlpha, I27LDOrigDimBgSetHidden, I27LDOrigDimOverlaySetAlpha, I27LDOrigDimOverlaySetHidden;
@@ -1442,6 +1443,10 @@ static void I27LDNotifQuickSetSelected(UIView *s, SEL c, BOOL selected) {
     ((void(*)(id,SEL,BOOL))I27LDOrigNotifQuickSetSelected)(s, c, selected);
     if (s && NSThread.isMainThread) GFRefresh(s);
 }
+static CGFloat I27LDQuickActionsDiameter(UIView *s, SEL c) {
+    if (I27LDNotifEnabled()) return 58.0;
+    return ((CGFloat(*)(id,SEL))I27LDOrigQuickActionsDiameter)(s, c);
+}
 static void I27LDNotifHostingLayout(UIView *s, SEL c) {
     ((void(*)(id,SEL))I27LDOrigNotifHostingLayout)(s, c);
     if (s && NSThread.isMainThread && I27LDNotifEnabled()) I27LDNotifScanHosting(s, 0);
@@ -1585,6 +1590,24 @@ static void GFInstallAllHooks(void) {
     GFInstall(&GFNotifClearAll,@"NCClickInteractionPresentedControl",(IMP)I27LDNotifClearAllLayout,(IMP)I27LDNotifClearAllWindow,(IMP)I27LDNotifClearAllTraits);
     GFInstall(&GFNotifQuickAction,@"CSQuickActionsButton",(IMP)I27LDNotifQuickLayout,(IMP)I27LDNotifQuickWindow,(IMP)I27LDNotifQuickTraits);
     GFInstallOptionalMethod(GFNotifQuickAction.cls,@"setSelected:",3,(IMP)I27LDNotifQuickSetSelected,&I27LDOrigNotifQuickSetSelected);
+    if (!I27LDOrigQuickActionsDiameter) {
+        Class qaViewCls = NSClassFromString(@"CSQuickActionsView");
+        if (qaViewCls && [qaViewCls isSubclassOfClass:UIView.class]) {
+            SEL dSel = NSSelectorFromString(@"_buttonDiameter");
+            Method dMethod = class_getInstanceMethod(qaViewCls, dSel);
+            if (dMethod && method_getNumberOfArguments(dMethod) == 2) {
+                char retType[32] = {0};
+                method_getReturnType(dMethod, retType, sizeof(retType));
+                if (retType[0] == 'd') {
+                    class_addMethod(qaViewCls, dSel, method_getImplementation(dMethod), method_getTypeEncoding(dMethod));
+                    unsigned cnt = 0; Method *owned = class_copyMethodList(qaViewCls, &cnt); Method local = NULL;
+                    for (unsigned j = 0; j < cnt; ++j) if (method_getName(owned[j]) == dSel) local = owned[j];
+                    free(owned);
+                    if (local) I27LDOrigQuickActionsDiameter = method_setImplementation(local, (IMP)I27LDQuickActionsDiameter);
+                }
+            }
+        }
+    }
     GFInstallOptionalVoid(NSClassFromString(@"NCNotificationListSupplementaryHostingView"),@"layoutSubviews",(IMP)I27LDNotifHostingLayout,&I27LDOrigNotifHostingLayout);
     GFInstallOptionalVoid(NSClassFromString(@"NCNotificationListView"),@"layoutSubviews",(IMP)I27LDNotifListLayout,&I27LDOrigNotifListLayout);
     Class cellCls = NSClassFromString(@"NCNotificationListCell");
@@ -1605,7 +1628,14 @@ static void GFInstallAllHooks(void) {
 static void GFScan(UIView *v, NSUInteger *budget) {
     if (!v || !*budget) return;
     --*budget;
-    if (I27LDNotifEnabled() && I27LDIsNotifView(v)) GFRefresh(v);
+    if (I27LDNotifEnabled()) {
+        if (I27LDNotifIsClass(v, "CSQuickActionsView") &&
+            !objc_getAssociatedObject(v, &I27LDQuickSizedKey)) {
+            objc_setAssociatedObject(v, &I27LDQuickSizedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [v setNeedsLayout];
+        }
+        if (I27LDIsNotifView(v)) GFRefresh(v);
+    }
     for (UIView *child in v.subviews) GFScan(child,budget);
 }
 static void I27LDFolderScanWindows(void) {

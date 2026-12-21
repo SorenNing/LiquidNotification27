@@ -48,7 +48,7 @@ static RenderUniformSet BuildRenderUniformSet(const GFRenderUniformKey &key) {
 }
 
 static constexpr uint32_t kBlurRingSize = 4;
-static constexpr NSUInteger kQTexW = 320;
+static constexpr NSUInteger kQTexW = 640;
 static constexpr NSUInteger kQTexH = 320;
 static constexpr MTLPixelFormat kQBlurFormat = MTLPixelFormatRGBA16Float;
 
@@ -569,87 +569,81 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
     }
     float blurStepScale = 0.72f;
     if (styleMode == 1U) {
-        // Option A refined (0.1.19): crisp 0.85pt rim + whisper-light 0.25 fluid softening +
-        // graceful edge refraction bend (matching QQ Music ref boxes) + toned-down non-chalky rim highlight.
+        // 0.1.20: crystal-clear liquid glass for both Light & Dark modes, crisp white top/bottom rim glow,
+        // smooth inner-bevel left/right side dark rim, and natural stacked rear cards.
         if (gActiveRenderSubdued) {
-            uniforms.glass.glassFace = simd_make_float4(0.015f, 1.01f, 1.04f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.42f;
-            uniforms.glass.chainInner.x *= 0.40f;
-            uniforms.glass.chainInner.y *= 0.62f;
-            uniforms.glass.glassOuter.x *= 0.38f;
-            uniforms.glass.chromaticSpread = 0.0f;
-            uniforms.glass.glassHighlight.x *= 0.42f;
-            uniforms.glass.glassHighlight.y *= 0.45f;
-            uniforms.glass.glassHighlight.z *= 0.32f;
-            uniforms.glass.glassShadow.x = 0.025f;
-            uniforms.glass.glassShadow.y = 0.06f;
-            uniforms.glass.glassRim.w = 0.0f;
+            uniforms.glass.glassFace = simd_make_float4(0.03f, 1.02f, 1.05f, 1.0f);
+            uniforms.glass.mergeParams.w *= 0.55f;
+            uniforms.glass.chainInner.x *= 0.52f;
+            uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.42f * pixelsPerPoint);
+            uniforms.glass.glassOuter.x *= 0.50f;
+            uniforms.glass.chromaticSpread = 0.25f;
+            uniforms.glass.glassHighlight.x *= 0.88f;
+            uniforms.glass.glassHighlight.y *= 0.90f;
+            uniforms.glass.glassHighlight.z *= 0.75f;
+            uniforms.glass.glassShadow.x = 0.040f;
+            uniforms.glass.glassShadow.y = 0.10f;
+            uniforms.glass.glassRim.w = -0.16f;
             uniforms.glass.glassFaceFill = isDark
-                ? simd_make_float4(0.10f, 0.12f, 0.16f, 0.04f)
-                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.03f);
-            uniforms.glass.glassScale.z = 1.0f;
-            blurStepScale = 0.22f;
+                ? simd_make_float4(0.11f, 0.14f, 0.18f, 0.09f)
+                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.08f);
+            uniforms.glass.glassScale.z = 0.0f;
+            blurStepScale = 0.25f;
         } else {
-            uniforms.glass.glassFace = isDark
-                ? simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f)
-                : simd_make_float4(0.06f, 1.04f, 1.06f, 1.0f);
+            uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
             uniforms.glass.mergeParams.w *= 0.90f;
             uniforms.glass.chainInner.x *= 0.92f;
-            // Extend refraction reach all the way to the vertical center of the card (full half-height),
-            // instead of clamping at 16pt edge-only, so the wallpaper curves smoothly across the whole card.
             uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.52f * pixelsPerPoint);
             uniforms.glass.glassOuter.x *= 0.80f;
             uniforms.glass.chromaticSpread = 0.55f;
-            uniforms.glass.glassHighlight.x *= 0.62f;
-            uniforms.glass.glassHighlight.y *= 0.68f;
-            uniforms.glass.glassHighlight.z *= 0.45f;
+            uniforms.glass.glassHighlight.x *= 0.98f;
+            uniforms.glass.glassHighlight.y *= 1.00f;
+            uniforms.glass.glassHighlight.z *= 0.85f;
             uniforms.glass.glassShadow.x = 0.048f;
             uniforms.glass.glassShadow.y = 0.14f;
-            uniforms.glass.glassRim.w = 0.0f;
-            // Keep Dark Mode ultra-clear (white text is crisp), while lifting Light Mode frosted veil (0.26)
-            // so black text stays effortlessly legible even over dark red/black wallpapers.
+            uniforms.glass.glassRim.w = -0.18f;
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.12f, 0.15f, 0.19f, 0.11f)
-                : simd_make_float4(0.97f, 0.98f, 1.00f, 0.26f);
+                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.10f);
             uniforms.glass.glassScale.z = 0.0f;
-            blurStepScale = isDark ? 0.25f : 0.32f;
+            blurStepScale = 0.25f;
         }
     } else if (styleMode == 3U) {
         // Top Notification Banner (SBBannerWindow / NCDimmableView):
-        // lush frosted liquid glass (matched to QQ banner reference) so text stays razor-sharp over desktop icons.
+        // creamy half-res 2-pass Gaussian frost (zero macro-block grain) + matching smooth left/right side rim.
         uniforms.glass.glassFace = isDark
             ? simd_make_float4(0.03f, 1.02f, 1.05f, 1.0f)
-            : simd_make_float4(0.06f, 1.04f, 1.05f, 1.0f);
+            : simd_make_float4(0.05f, 1.03f, 1.05f, 1.0f);
         uniforms.glass.mergeParams.w *= 0.60f;
         uniforms.glass.chainInner.x *= 0.58f;
         uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.42f * pixelsPerPoint);
         uniforms.glass.glassOuter.x *= 0.55f;
         uniforms.glass.chromaticSpread = 0.35f;
-        uniforms.glass.glassHighlight.x *= 0.62f;
-        uniforms.glass.glassHighlight.y *= 0.68f;
-        uniforms.glass.glassHighlight.z *= 0.45f;
+        uniforms.glass.glassHighlight.x *= 0.98f;
+        uniforms.glass.glassHighlight.y *= 1.00f;
+        uniforms.glass.glassHighlight.z *= 0.85f;
         uniforms.glass.glassShadow.x = 0.042f;
         uniforms.glass.glassShadow.y = 0.16f;
-        uniforms.glass.glassRim.w = 0.0f;
+        uniforms.glass.glassRim.w = -0.18f;
         uniforms.glass.glassFaceFill = isDark
             ? simd_make_float4(0.14f, 0.16f, 0.20f, 0.34f)
             : simd_make_float4(0.96f, 0.97f, 0.99f, 0.44f);
         uniforms.glass.glassScale.z = 0.0f;
-        blurStepScale = 0.85f;
+        blurStepScale = 0.65f;
     } else if (styleMode == 2U) {
-        // Lock Screen Quick Action orbs (Flashlight / Camera): full-orb smooth lens refraction + soft non-chalky rim.
+        // Lock Screen Quick Action orbs (Flashlight / Camera): full-orb smooth lens refraction + crisp highlight & side rim.
         uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
         uniforms.glass.mergeParams.w *= 0.85f;
         uniforms.glass.chainInner.x *= 0.88f;
         uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.52f * pixelsPerPoint);
         uniforms.glass.glassOuter.x *= 0.78f;
         uniforms.glass.chromaticSpread = 0.55f;
-        uniforms.glass.glassHighlight.x *= 0.66f;
-        uniforms.glass.glassHighlight.y *= 0.70f;
-        uniforms.glass.glassHighlight.z *= 0.48f;
+        uniforms.glass.glassHighlight.x *= 1.00f;
+        uniforms.glass.glassHighlight.y *= 1.02f;
+        uniforms.glass.glassHighlight.z *= 0.88f;
         uniforms.glass.glassShadow.x = 0.045f;
         uniforms.glass.glassShadow.y = 0.15f;
-        uniforms.glass.glassRim.w = 0.0f;
+        uniforms.glass.glassRim.w = -0.16f;
         uniforms.glass.glassFaceFill = isDark
             ? simd_make_float4(0.14f, 0.17f, 0.21f, 0.12f)
             : simd_make_float4(0.95f, 0.97f, 1.00f, 0.10f);
@@ -732,8 +726,10 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
 
     BOOL blurReady = NO;
     if (blurStepScale > 0.01f && pipes.down && pipes.blurH && pipes.blurV && blurA && blurB) {
-        NSUInteger qw = (NSUInteger)lroundf(vpW * 0.25f);
-        NSUInteger qh = (NSUInteger)lroundf(vpH * 0.25f);
+        const BOOL isBannerBlur = (styleMode == 3U);
+        const float downScale = isBannerBlur ? 0.50f : 0.25f;
+        NSUInteger qw = (NSUInteger)lroundf(vpW * downScale);
+        NSUInteger qh = (NSUInteger)lroundf(vpH * downScale);
         if (qw < 16) qw = 16; else if (qw > kQTexW) qw = kQTexW;
         if (qh < 16) qh = 16; else if (qh > kQTexH) qh = kQTexH;
 
@@ -745,9 +741,11 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         const float blurMinV = 0.5f * invQTexH;
         const float blurMaxU = ((float)qw - 0.5f) * invQTexW;
         const float blurMaxV = ((float)qh - 0.5f) * invQTexH;
-        const float targetPxPerStep = 4.0f * blurStepScale * (pixelsPerPoint / 3.0f);
-        const float stepTexX = fminf(targetPxPerStep * (float)qw / fmaxf(vpW, 1.0f), 0.95f);
-        const float stepTexY = fminf(targetPxPerStep * (float)qh / fmaxf(vpH, 1.0f), 0.95f);
+        const float targetPxPerStep = (isBannerBlur ? 2.6f : 4.0f) * blurStepScale * (pixelsPerPoint / 3.0f);
+        const float maxStep = isBannerBlur ? 0.65f : 0.95f;
+        const float stepTexX = fminf(targetPxPerStep * (float)qw / fmaxf(vpW, 1.0f), maxStep);
+        const float stepTexY = fminf(targetPxPerStep * (float)qh / fmaxf(vpH, 1.0f), maxStep);
+        const int blurRounds = isBannerBlur ? 2 : 1;
 
         MTLRenderPassDescriptor *bPass = ThreadLocalFolderBlurPassDesc(threadState);
         MTLRenderPassColorAttachmentDescriptor *bAtt = bPass.colorAttachments[0];
@@ -774,13 +772,15 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                 [encD drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                 [encD endEncoding];
 
-                QuarterBlurParams pH{};
-                pH.srcRect = simd_make_float4(0.0f, 0.0f, blurScaleU, blurScaleV);
-                pH.uvLimits = simd_make_float4(blurMinU, blurMinV, blurMaxU, blurMaxV);
-                pH.stepInfo = simd_make_float4(stepTexX * invQTexW, 0.0f, 0.0f, 0.0f);
-                bAtt.texture = blurB;
-                id<MTLRenderCommandEncoder> encH = [commandBuffer renderCommandEncoderWithDescriptor:bPass];
-                if (encH) {
+                BOOL roundOk = YES;
+                for (int r = 0; r < blurRounds && roundOk; ++r) {
+                    QuarterBlurParams pH{};
+                    pH.srcRect = simd_make_float4(0.0f, 0.0f, blurScaleU, blurScaleV);
+                    pH.uvLimits = simd_make_float4(blurMinU, blurMinV, blurMaxU, blurMaxV);
+                    pH.stepInfo = simd_make_float4(stepTexX * invQTexW, 0.0f, 0.0f, 0.0f);
+                    bAtt.texture = blurB;
+                    id<MTLRenderCommandEncoder> encH = [commandBuffer renderCommandEncoderWithDescriptor:bPass];
+                    if (!encH) { roundOk = NO; break; }
                     [encH setViewport:qvp];
                     [encH setRenderPipelineState:pipes.blurH];
                     [encH setVertexBuffer:quadBuffer offset:0 atIndex:0];
@@ -795,18 +795,19 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                     pV.stepInfo = simd_make_float4(0.0f, stepTexY * invQTexH, 0.0f, 0.0f);
                     bAtt.texture = blurA;
                     id<MTLRenderCommandEncoder> encV = [commandBuffer renderCommandEncoderWithDescriptor:bPass];
-                    if (encV) {
-                        [encV setViewport:qvp];
-                        [encV setRenderPipelineState:pipes.blurV];
-                        [encV setVertexBuffer:quadBuffer offset:0 atIndex:0];
-                        [encV setFragmentTexture:blurB atIndex:0];
-                        [encV setFragmentBytes:&pV length:sizeof(pV) atIndex:0];
-                        [encV drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-                        [encV endEncoding];
-                        uniforms.glass.lens26Green0 = simd_make_float4(blurScaleU, blurScaleV, blurMinU, blurMinV);
-                        uniforms.glass.lens26Blue0 = simd_make_float4(srcHalfX, srcHalfY, blurMaxU, blurMaxV);
-                        blurReady = YES;
-                    }
+                    if (!encV) { roundOk = NO; break; }
+                    [encV setViewport:qvp];
+                    [encV setRenderPipelineState:pipes.blurV];
+                    [encV setVertexBuffer:quadBuffer offset:0 atIndex:0];
+                    [encV setFragmentTexture:blurB atIndex:0];
+                    [encV setFragmentBytes:&pV length:sizeof(pV) atIndex:0];
+                    [encV drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    [encV endEncoding];
+                }
+                if (roundOk) {
+                    uniforms.glass.lens26Green0 = simd_make_float4(blurScaleU, blurScaleV, blurMinU, blurMinV);
+                    uniforms.glass.lens26Blue0 = simd_make_float4(srcHalfX, srcHalfY, blurMaxU, blurMaxV);
+                    blurReady = YES;
                 }
             }
         } @finally {

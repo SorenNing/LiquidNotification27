@@ -889,8 +889,24 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
     }
 
     float3 color = mix(outside, inside, coverage);
-    if (band > 0.0 && params.glassRim.w != 0.0) {
-        color *= 1.0 + params.glassRim.w * band * (3.0 - 2.0 * color);
+    // Smooth inner-bevel left & right side dark rim only (never 360°):
+    // placed safely inside the SDF interior (s = -frameD in 0..1.85pt) so iOS continuous
+    // superellipse corner masks never chew the dark line into dashed fragments, while smoothly
+    // tapering along corner normal curvature.
+    if (!generation26 && params.glassRim.w != 0.0 && s > -fw && s < 2.2 * px + fw) {
+        float c = cos(max(params.glassRim.y, 0.01));
+        float depthMask = smoothstep(-fw, 0.45 * px, s) * (1.0 - smoothstep(0.65 * px, 1.85 * px, s));
+        float sideBand = 0.0;
+        for (int side = 0; side < 2; side++) {
+            float facing = (side == 0) ? n.x : -n.x;
+            float v = clamp((facing - c) / max(1.0 - c, 1e-4), 0.0, 1.0);
+            v = v * v * (3.0 - 2.0 * v);
+            sideBand += v;
+        }
+        sideBand = clamp(sideBand, 0.0, 1.0) * depthMask;
+        if (sideBand > 0.0) {
+            color *= 1.0 + params.glassRim.w * sideBand * (3.0 - 2.0 * color);
+        }
     }
     color += restore;
     if (!GF_FAST_CLEAR && tintColor.a > 0.001h) {
@@ -906,14 +922,9 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
                 + glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, -dot(n, float2(-M_SQRT1_2_F, -M_SQRT1_2_F))))
             : (glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, up)
                 + glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, -up)
-                + 0.28f * glassLight(s, fw, lineHeight, 0.0, 0.0, 0.0, 1.0)
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, up)
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, -up));
         if (light > 0.0) {
-            if (params.glassScale.z > 0.5f) {
-                float yNorm = clamp((p.y - (center.y - halfSize.y)) / max(2.0f * halfSize.y, 1.0f), 0.0f, 1.0f);
-                light *= smoothstep(0.55f, 0.85f, yNorm);
-            }
             float3 baseClamped = clamp(color, 0.0, 1.0);
             float3 glowed = clamp(color + light * (glassVibrancy(color, params.glassHighlight) - color), 0.0, 1.0);
             color = mix(baseClamped, glowed, 0.65f);

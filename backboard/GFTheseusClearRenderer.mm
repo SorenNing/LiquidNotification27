@@ -568,64 +568,63 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
     }
     float blurStepScale = 0.72f;
     if (styleMode == 1U) {
-        // Zero-blur Thick Translucent Crystal Glass (matched to QQ Music reference):
-        // skip Gaussian blur passes (blurStepScale = 0), keep restrained edge refraction (no warping),
-        // add subtle physical crystal body sheen, 2.2pt rounded bevel highlight, and soft drop shadow.
+        // Option A (1:1 QQ Music reference): crisp 0.85pt hairline rim + whisper-light 0.25 fluid softening
+        // + even translucent crystal sheen + restrained edge refraction & soft drop shadow.
         if (gActiveRenderSubdued) {
             uniforms.glass.glassFace = simd_make_float4(0.015f, 1.01f, 1.04f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.30f;
-            uniforms.glass.chainInner.x *= 0.28f;
-            uniforms.glass.chainInner.y *= 0.48f;
-            uniforms.glass.glassOuter.x *= 0.28f;
+            uniforms.glass.mergeParams.w *= 0.28f;
+            uniforms.glass.chainInner.x *= 0.26f;
+            uniforms.glass.chainInner.y *= 0.46f;
+            uniforms.glass.glassOuter.x *= 0.26f;
             uniforms.glass.chromaticSpread = 0.0f;
-            uniforms.glass.glassHighlight.x *= 0.68f;
-            uniforms.glass.glassHighlight.y *= 0.68f;
-            uniforms.glass.glassHighlight.z *= 0.68f;
-            uniforms.glass.glassShadow.x = 0.028f;
+            uniforms.glass.glassHighlight.x *= 0.65f;
+            uniforms.glass.glassHighlight.y *= 0.65f;
+            uniforms.glass.glassHighlight.z *= 0.65f;
+            uniforms.glass.glassShadow.x = 0.025f;
             uniforms.glass.glassShadow.y = 0.06f;
-            uniforms.glass.glassRim.w = -0.09f;
+            uniforms.glass.glassRim.w = -0.08f;
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.10f, 0.12f, 0.16f, 0.04f)
                 : simd_make_float4(0.96f, 0.98f, 1.00f, 0.03f);
             uniforms.glass.glassScale.z = 1.0f;
-            blurStepScale = 0.0f;
+            blurStepScale = 0.22f;
         } else {
-            uniforms.glass.glassFace = simd_make_float4(0.04f, 1.03f, 1.06f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.50f;
-            uniforms.glass.chainInner.x *= 0.48f;
-            uniforms.glass.chainInner.y *= 0.65f;
-            uniforms.glass.glassOuter.x *= 0.48f;
-            uniforms.glass.chromaticSpread = 0.35f;
-            uniforms.glass.glassHighlight.x *= 1.28f;
-            uniforms.glass.glassHighlight.y *= 1.28f;
-            uniforms.glass.glassHighlight.z *= 1.28f;
-            uniforms.glass.glassShadow.x = 0.055f;
+            uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
+            uniforms.glass.mergeParams.w *= 0.45f;
+            uniforms.glass.chainInner.x *= 0.42f;
+            uniforms.glass.chainInner.y *= 0.60f;
+            uniforms.glass.glassOuter.x *= 0.42f;
+            uniforms.glass.chromaticSpread = 0.30f;
+            uniforms.glass.glassHighlight.x *= 1.18f;
+            uniforms.glass.glassHighlight.y *= 1.18f;
+            uniforms.glass.glassHighlight.z *= 1.18f;
+            uniforms.glass.glassShadow.x = 0.048f;
             uniforms.glass.glassShadow.y = 0.14f;
-            uniforms.glass.glassRim.w = -0.16f;
+            uniforms.glass.glassRim.w = -0.14f;
             uniforms.glass.glassFaceFill = isDark
-                ? simd_make_float4(0.12f, 0.14f, 0.18f, 0.09f)
-                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.09f);
+                ? simd_make_float4(0.12f, 0.15f, 0.19f, 0.11f)
+                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.10f);
             uniforms.glass.glassScale.z = 0.0f;
-            blurStepScale = 0.0f;
+            blurStepScale = 0.25f;
         }
     } else if (styleMode == 2U) {
-        // Lock Screen Quick Action orbs (Flashlight / Camera): zero-blur thick rounded glass orb + soft drop shadow.
-        uniforms.glass.glassFace = simd_make_float4(0.04f, 1.03f, 1.06f, 1.0f);
-        uniforms.glass.mergeParams.w *= 0.55f;
-        uniforms.glass.chainInner.x *= 0.52f;
-        uniforms.glass.glassOuter.x *= 0.52f;
-        uniforms.glass.chromaticSpread = 0.40f;
-        uniforms.glass.glassHighlight.x *= 1.32f;
-        uniforms.glass.glassHighlight.y *= 1.32f;
-        uniforms.glass.glassHighlight.z *= 1.32f;
-        uniforms.glass.glassShadow.x = 0.052f;
-        uniforms.glass.glassShadow.y = 0.16f;
-        uniforms.glass.glassRim.w = -0.15f;
+        // Lock Screen Quick Action orbs (Flashlight / Camera): crisp 0.85pt rim + 0.24 light fluid softening.
+        uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
+        uniforms.glass.mergeParams.w *= 0.50f;
+        uniforms.glass.chainInner.x *= 0.48f;
+        uniforms.glass.glassOuter.x *= 0.48f;
+        uniforms.glass.chromaticSpread = 0.35f;
+        uniforms.glass.glassHighlight.x *= 1.22f;
+        uniforms.glass.glassHighlight.y *= 1.22f;
+        uniforms.glass.glassHighlight.z *= 1.22f;
+        uniforms.glass.glassShadow.x = 0.045f;
+        uniforms.glass.glassShadow.y = 0.15f;
+        uniforms.glass.glassRim.w = -0.13f;
         uniforms.glass.glassFaceFill = isDark
-            ? simd_make_float4(0.14f, 0.16f, 0.20f, 0.10f)
-            : simd_make_float4(0.95f, 0.97f, 1.00f, 0.09f);
+            ? simd_make_float4(0.14f, 0.17f, 0.21f, 0.12f)
+            : simd_make_float4(0.95f, 0.97f, 1.00f, 0.10f);
         uniforms.glass.glassScale.z = 0.0f;
-        blurStepScale = 0.0f;
+        blurStepScale = 0.24f;
     } else {
         uniforms.glass.glassScale.z = 0.0f;
     }

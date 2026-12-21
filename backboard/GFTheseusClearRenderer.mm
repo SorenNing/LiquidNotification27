@@ -590,9 +590,11 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             blurStepScale = 0.22f;
         } else {
             uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.88f;
-            uniforms.glass.chainInner.x *= 0.88f;
-            uniforms.glass.chainInner.y *= 0.95f;
+            uniforms.glass.mergeParams.w *= 0.90f;
+            uniforms.glass.chainInner.x *= 0.92f;
+            // Extend refraction reach all the way to the vertical center of the card (full half-height),
+            // instead of clamping at 16pt edge-only, so the wallpaper curves smoothly across the whole card.
+            uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.52f * pixelsPerPoint);
             uniforms.glass.glassOuter.x *= 0.80f;
             uniforms.glass.chromaticSpread = 0.55f;
             uniforms.glass.glassHighlight.x *= 0.62f;
@@ -608,10 +610,11 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             blurStepScale = 0.25f;
         }
     } else if (styleMode == 2U) {
-        // Lock Screen Quick Action orbs (Flashlight / Camera): graceful orb refraction + soft non-chalky rim.
+        // Lock Screen Quick Action orbs (Flashlight / Camera): full-orb smooth lens refraction + soft non-chalky rim.
         uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
         uniforms.glass.mergeParams.w *= 0.85f;
-        uniforms.glass.chainInner.x *= 0.85f;
+        uniforms.glass.chainInner.x *= 0.88f;
+        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.52f * pixelsPerPoint);
         uniforms.glass.glassOuter.x *= 0.78f;
         uniforms.glass.chromaticSpread = 0.55f;
         uniforms.glass.glassHighlight.x *= 0.66f;

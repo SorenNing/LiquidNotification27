@@ -3,10 +3,10 @@
   "displayName": "Notification 27",
   "repository": "SorenNing/LiquidNotification27",
   "package": "com.ning.liquidnotification",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "deployment": "17.0",
-  "glassBaseline": "ning682/GlassPlatter df6eca8f00abcdd078b1aafc431223388558f706",
-  "author": "Ning&Vadim Drobinin",
+  "glassBaseline": "ning682/ios27-animations-0.3.3 94d3db7681571e75dd420e4d52d43c33bca42fb3 (iOS27features 1.0.9)",
+  "author": "Ning",
   "maintainer": "Ning",
   "buildPolicy": "workflow_dispatch only; source sync plus per-blob verification first; one authorized dual run; no automatic retries",
   "variants": {

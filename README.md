@@ -1,7 +1,11 @@
-# Notification 27 0.1.13
+# Notification 27 0.1.14
 
-An independent SpringBoard tweak for iOS 17+. It uses [GlassPlatter](https://github.com/ning682/GlassPlatter/tree/df6eca8f00abcdd078b1aafc431223388558f706) with native background geometry across notification cards, floating banners, the Lock Screen media player, summary and discovery platters, Live Activity platters, expanded action backgrounds, swipe/clear/collapse controls, the Lock Screen Focus pill, and the Lock Screen flashlight and camera. Unrecognized backgrounds keep their system appearance.
+An independent SpringBoard + `backboardd` Metal Clear Liquid Glass tweak for iOS 17+, migrated from the `iOS27features` 1.0.9 (`94d3db7`) notification pipeline.
 
-The fill uses partial UIKit blur and tuned adaptive translucent washes: Dark mode is lifted into clearer dark glass, Light mode is gently toned down without turning dark, and Light mode idle quick actions pair light translucent glass with dark glyphs (restoring native appearance in Dark mode or when selected). The original directional rim profiles, shade and shadow rendering are unchanged. The adapter follows native background geometry and visibility; notification content, interactions, grouping and stack transitions remain handled by iOS.
+## Architecture
 
-One SpringBoard dylib only; no settings bundle, Metal or backboardd component. Builds are manually authorized, for arm64 rootless and arm64e RootHide. See `Vendor/GlassPlatter` for upstream attribution and license.
+- **SpringBoard (`LiquidNotification.dylib`)**: Hooks `PLPlatterView`, `NCNotificationSummaryPlatterView`, `PLPlatterActionButton`, `NCToggleControl`, `NCClickInteractionPresentedControl`, `CSQuickActionsButton`, `NCNotificationListView`, `NCNotificationListCell`, and stack dimming views. Packs per-slot geometry and `bit 55` subdued state over lock-free Darwin notifications (`com.ning.liquidnotification.*`), enables `disablesOccludedBackdropBlurs`, and reconciles native stack dimming overlays without modifying content or animations.
+- **backboardd (`LiquidNotificationBackboard.dylib`)**: Embeds the 3-pass isotropic 1/4-resolution Gaussian blur and `kFolderFastClear` Metal shader (`LN.metal`), delivering iOS 27.2.1 Clear Liquid Glass optics for front/subdued notification cards (`styleMode = 1`) and Lock Screen quick action orbs (`styleMode = 2`).
+- **Isolation**: Uses an independent `com.ning.liquidnotification.*` IPC, filter atom, and crash-loop guard namespace.
+
+Builds are manually authorized via `workflow_dispatch` for `arm64` rootless and `arm64e` RootHide.

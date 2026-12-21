@@ -100,65 +100,76 @@ def verify(deb, scheme):
     control = dict(line.split(': ', 1) for line in controls['control'].decode().splitlines() if line)
     require(control.get('Architecture') == ('iphoneos-arm64' if scheme == 'rootless' else 'iphoneos-arm64e'), 'Wrong architecture')
     require(control.get('Name') == 'Notification 27' and control.get('Package') == 'com.ning.liquidnotification', 'Wrong package identity')
-    require(control.get('Author') == 'Ning&Vadim Drobinin' and control.get('Maintainer') == 'Ning', 'Wrong authorship')
-    require(control.get('Version') == '0.1.13', 'Wrong version')
+    require(control.get('Author') == 'Ning' and control.get('Maintainer') == 'Ning', 'Wrong authorship')
+    require(control.get('Version') == '0.1.14', 'Wrong version')
     require(control.get('Conflicts') == 'com.ning.notificationplatterglass', 'Missing conflict guard')
     depends = 'mobilesubstrate, firmware (>= 17.0)' + (', roothide (>= 0.0.1)' if scheme == 'roothide' else '')
     require(control.get('Depends') == depends and int(control.get('Installed-Size', '0')) > 0, 'Wrong dependencies or size')
     prefix = 'var/jb/' if scheme == 'rootless' else ''
-    base = prefix + 'Library/MobileSubstrate/DynamicLibraries/LiquidNotification'
+    sb_base = prefix + 'Library/MobileSubstrate/DynamicLibraries/LiquidNotification'
+    bb_base = prefix + 'Library/MobileSubstrate/DynamicLibraries/LiquidNotificationBackboard'
     docs = prefix + 'usr/share/doc/com.ning.liquidnotification/'
-    path = base + '.dylib'
-    expected = {path, base + '.plist', docs + 'NOTICE', docs + 'GlassPlatter-LICENSE'}
-    if scheme == 'roothide': expected.add(docs + 'RootHide-LICENSE')
+    sb_path = sb_base + '.dylib'
+    bb_path = bb_base + '.dylib'
+    expected = {sb_path, sb_base + '.plist', bb_path, bb_base + '.plist'}
+    if scheme == 'roothide':
+        expected.add(docs + 'RootHide-LICENSE')
     require(set(files) == expected, 'Unexpected package payload')
-    md5 = dict((k,v) for v,k in (line.split('  ', 1) for line in controls['md5sums'].decode().splitlines()))
-    require(md5 == {k:hashlib.md5(v).hexdigest() for k,v in files.items()}, 'Payload hash mismatch')
-    require(plistlib.loads(files[base + '.plist']) == {'Filter': {'Bundles': ['com.apple.springboard']}}, 'Wrong process filter')
-    require(modes[path] & 0o111, 'Dylib not executable')
-    binary = files[path]
-    require(b'LNCreateGlassPlatter' in binary and b'LNSetGlassPlatterRadius' in binary and b'GlassPlatterView' in binary, 'Missing original GlassPlatter bridge')
-    require(b'LNSetGlassPlatterTone' in binary, 'Missing separate quick-action material bridge')
-    for marker in (
-        b'PLPlatterActionButton', b'NCClickInteractionPresentedControl', b'CSQuickActionsButton',
-        b'CSFocusActivityIndicator', b'CSAdjunctItemView',
-        b'NCNotificationListSupplementaryHostingView', b'PLGlyphControl', b'PLExpandedPlatterView',
+    md5 = dict((k, v) for v, k in (line.split('  ', 1) for line in controls['md5sums'].decode().splitlines()))
+    require(md5 == {k: hashlib.md5(v).hexdigest() for k, v in files.items()}, 'Payload hash mismatch')
+    require(plistlib.loads(files[sb_base + '.plist']) == {'Filter': {'Bundles': ['com.apple.springboard']}}, 'Wrong SpringBoard process filter')
+    require(plistlib.loads(files[bb_base + '.plist']) == {'Filter': {'Bundles': ['com.apple.backboardd']}}, 'Wrong backboardd process filter')
+
+    sb_bin = files[sb_path]
+    bb_bin = files[bb_path]
+    for path, binary, markers in (
+        (sb_path, sb_bin, (
+            b'configureStackDimmingForTransform:',
+            b'NCNotificationListStackBackgroundDimmingView',
+            b'NCNotificationListStackDimmingOverlayView',
+            b'disablesOccludedBackdropBlurs',
+            b'CSQuickActionsButton',
+            b'com.ning.liquidnotification.geometry.v1.',
+        )),
+        (bb_path, bb_bin, (
+            b'glassQuarterDown4x4',
+            b'glassQuarterBlurH',
+            b'glassQuarterBlurV',
+            b'glassRenderFragment',
+            b'com.ning.liquidnotification.theseus.',
+        )),
     ):
-        require(marker in binary, 'Missing scoped button/platter path')
-    for marker in (b'configureStackDimming', b'ln_setClearStackCoverPaths', b'LiquidNotificationBackboard'):
-        require(marker not in binary, 'Legacy logic present')
-    info = macho(binary, scheme)
+        require(modes[path] & 0o111, f'{path} not executable')
+        for marker in markers:
+            require(marker in binary, f'Missing marker {marker!r} in {path}')
+        require(b'com.ning.glassfolder' not in binary, f'Namespace collision in {path}')
+
     require(platform.system() == 'Darwin', 'Strict codesign verification requires macOS')
-    with tempfile.TemporaryDirectory(prefix='ln-verify-') as temp:
-        target = Path(temp) / 'LiquidNotification.dylib'
-        target.write_bytes(binary)
-        result = subprocess.run(['codesign', '--verify', '--strict', '--verbose=4', str(target)], capture_output=True, text=True)
-        require(result.returncode == 0, 'codesign strict verification failed: ' + result.stderr)
-    info.update({'path': path, 'sha256': digest(binary), 'codesignStrictPassed': True})
-    bins = [info]
+    bins = []
+    for path, binary in ((sb_path, sb_bin), (bb_path, bb_bin)):
+        info = macho(binary, scheme)
+        with tempfile.TemporaryDirectory(prefix='ln-verify-') as temp:
+            target = Path(temp) / Path(path).name
+            target.write_bytes(binary)
+            result = subprocess.run(['codesign', '--verify', '--strict', '--verbose=4', str(target)], capture_output=True, text=True)
+            require(result.returncode == 0, 'codesign strict verification failed: ' + result.stderr)
+        info.update({'path': path, 'sha256': digest(binary), 'codesignStrictPassed': True})
+        bins.append(info)
+
     report = {
         'scheme': scheme,
         'deb': deb.name,
-        'bytes': len(raw),
-        'sha256': digest(raw),
-        'control': control,
+        'debSHA256': digest(raw),
+        'package': control['Package'],
+        'version': control['Version'],
         'binaries': bins,
-        'files': {name: digest(data) for name, data in sorted(files.items())},
-        'passed': True,
     }
-    output = deb.with_name(deb.stem + '-verification.json')
-    output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return report
-
-
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument('--scheme', choices=['rootless', 'roothide'], required=True)
-    p.add_argument('--deb', type=Path, required=True)
-    a = p.parse_args()
-    verify(a.deb, a.scheme)
+    deb.with_name(deb.stem + '-verification.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--scheme', required=True, choices=['rootless', 'roothide'])
+    parser.add_argument('--deb', required=True, type=Path)
+    args = parser.parse_args()
+    verify(args.deb, args.scheme)

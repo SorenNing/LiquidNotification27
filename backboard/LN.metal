@@ -909,6 +909,10 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, up)
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, -up));
         if (light > 0.0) {
+            if (params.glassScale.z > 0.5f) {
+                float yNorm = clamp((p.y - (center.y - halfSize.y)) / max(2.0f * halfSize.y, 1.0f), 0.0f, 1.0f);
+                light *= smoothstep(0.55f, 0.85f, yNorm);
+            }
             float3 baseClamped = clamp(color, 0.0, 1.0);
             float3 glowed = clamp(color + light * (glassVibrancy(color, params.glassHighlight) - color), 0.0, 1.0);
             color = mix(baseClamped, glowed, 0.65f);

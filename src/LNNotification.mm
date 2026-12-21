@@ -17,7 +17,7 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
 static char I27LDQuickHiddenKey;
-static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
+static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey, I27LDSubduedContentHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
 static Class GFMaterialClass(void);
@@ -50,6 +50,7 @@ static void I27LDNotifSyncQuickOverlays(UIView *material, CALayer *backdropLayer
 static BOOL I27LDNotifIsPureDimView(UIView *view);
 static void I27LDNotifSuppressDimNode(UIView *dimView, BOOL suppress);
 static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress);
+static void I27LDNotifSyncSubduedContent(UIView *platter, BOOL subdue);
 static BOOL I27LDNotifIsSubdued(UIView *view);
 static void I27LDNotifScanHosting(UIView *root, unsigned depth);
 static void I27LDNotifScanList(UIView *root, unsigned depth);
@@ -850,7 +851,10 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
         GFRestore(lifecycle.previousBinding);
         lifecycle.previousBinding=nil;
         ++lifecycle.previousGeneration;
-        if (isNotif && !isQuick) I27LDNotifReconcileDimming(view, NO);
+        if (isNotif && !isQuick) {
+            I27LDNotifReconcileDimming(view, NO);
+            I27LDNotifSyncSubduedContent(view, NO);
+        }
 
         return;
     }
@@ -863,7 +867,10 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     }
     if (!view.window) {
         GFCancelRetry(lifecycle);
-        if (!isQuick) I27LDNotifReconcileDimming(view, NO);
+        if (!isQuick) {
+            I27LDNotifReconcileDimming(view, NO);
+            I27LDNotifSyncSubduedContent(view, NO);
+        }
         GFRestore(binding);
         GFRestore(lifecycle.previousBinding);
         lifecycle.previousBinding=nil;
@@ -891,7 +898,10 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     }
     if (!layer) layer = GFNativeBackdrop(material);
     const BOOL notifSubdued = (isNotif && !isQuick) ? I27LDNotifIsSubdued(view) : NO;
-    if (isNotif && !isQuick) I27LDNotifReconcileDimming(view, YES);
+    if (isNotif && !isQuick) {
+        I27LDNotifReconcileDimming(view, YES);
+        I27LDNotifSyncSubduedContent(view, notifSubdued);
+    }
     if (!layer || CGRectIsEmpty(layer.bounds)) {
 
         GFDefer(view,lifecycle); return;
@@ -1327,6 +1337,31 @@ static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress) {
         node = node.superview;
     }
 }
+static void I27LDNotifSyncSubduedContent(UIView *platter, BOOL subdue) {
+    if (!platter) return;
+    if (I27LDIsNotifActionControl(platter) || I27LDIsQuickActionView(platter)) return;
+    UIView *content = I27LDNotifReadView(platter, "customContentView");
+    if (!content) content = I27LDNotifReadIvarView(platter, "_customContentView");
+    if (!content) return;
+    BOOL wasHidden = [objc_getAssociatedObject(content, &I27LDSubduedContentHiddenKey) boolValue];
+    if (subdue) {
+        if (!wasHidden) {
+            objc_setAssociatedObject(content, &I27LDSubduedContentHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (content.layer.opacity > 0.01f) {
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            content.layer.opacity = 0.0f;
+            [CATransaction commit];
+        }
+    } else if (wasHidden) {
+        objc_setAssociatedObject(content, &I27LDSubduedContentHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (content.layer.opacity < 0.99f) {
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            content.layer.opacity = 1.0f;
+            [CATransaction commit];
+        }
+    }
+}
 static BOOL I27LDNotifIsSubdued(UIView *view) {
     if (!view || !view.window) return NO;
     if (I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view)) return NO;
@@ -1436,6 +1471,14 @@ static void I27LDNotifResetReuseSubtree(UIView *root, unsigned depth) {
     if (!root || depth > 8) return;
     objc_setAssociatedObject(root, &I27LDStackScaleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (I27LDNotifIsPureDimView(root)) I27LDNotifSuppressDimNode(root, NO);
+    if ([objc_getAssociatedObject(root, &I27LDSubduedContentHiddenKey) boolValue]) {
+        objc_setAssociatedObject(root, &I27LDSubduedContentHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (root.layer.opacity < 0.99f) {
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            root.layer.opacity = 1.0f;
+            [CATransaction commit];
+        }
+    }
     for (UIView *child in root.subviews) I27LDNotifResetReuseSubtree(child, depth + 1);
 }
 static void I27LDNotifCellPrepareReuse(UIView *s, SEL c) {

@@ -41,6 +41,7 @@ static BOOL I27LDNotifReadBool(id obj, const char *selName);
 static BOOL I27LDNotifHasForegroundGraphic(UIView *view);
 static void I27LDNotifFindLiveActivity(UIView *root, BOOL *hasCustom, BOOL *hasActivity, unsigned depth);
 static BOOL I27LDIsNotifPlatter(UIView *view);
+static BOOL I27LDIsNotifBannerView(UIView *view);
 static BOOL I27LDIsNotifActionControl(UIView *view);
 static BOOL I27LDIsQuickActionView(UIView *view);
 static BOOL I27LDIsNotifView(UIView *view);
@@ -63,6 +64,9 @@ static void I27LDNotifSummaryTraits(UIView *s, SEL c, UITraitCollection *p);
 static void I27LDNotifActionLayout(UIView *s, SEL c);
 static void I27LDNotifActionWindow(UIView *s, SEL c);
 static void I27LDNotifActionTraits(UIView *s, SEL c, UITraitCollection *p);
+static void I27LDNotifCellActionLayout(UIView *s, SEL c);
+static void I27LDNotifCellActionWindow(UIView *s, SEL c);
+static void I27LDNotifCellActionTraits(UIView *s, SEL c, UITraitCollection *p);
 static void I27LDNotifToggleLayout(UIView *s, SEL c);
 static void I27LDNotifToggleWindow(UIView *s, SEL c);
 static void I27LDNotifToggleTraits(UIView *s, SEL c, UITraitCollection *p);
@@ -80,6 +84,9 @@ static void I27LDNotifResetReuseSubtree(UIView *root, unsigned depth);
 static void I27LDNotifCellDimTransform(UIView *s, SEL c, CGAffineTransform t);
 static void I27LDNotifDimmableTransform(UIView *s, SEL c, CGAffineTransform t);
 static void I27LDNotifShortLookTransform(UIView *s, SEL c, CGAffineTransform t);
+static void I27LDNotifVCViewDimTransform(UIView *s, SEL c, CGAffineTransform t);
+static void I27LDNotifCellSetTransform(UIView *s, SEL c, CGAffineTransform t);
+static void I27LDNotifCellDidMoveToSuperview(UIView *s, SEL c);
 static void I27LDNotifCellPrepareReuse(UIView *s, SEL c);
 static void I27LDDimBgSetAlpha(UIView *s, SEL c, CGFloat alpha);
 static void I27LDDimBgSetHidden(UIView *s, SEL c, BOOL hidden);
@@ -966,9 +973,12 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     CGFloat width=size.width,height=size.height;
     radius=MIN(radius,MIN(width,height)*0.5);
     if (!binding) {
+        const BOOL isBanner = !isQuick && I27LDIsNotifBannerView(view);
         int slot = isQuick
             ? LNAcquireSlotInRange(GFUsedSlots, LN_MAX_SLOTS, LN_QUICK_ACTION_SLOT_BASE, LN_MAX_SLOTS)
-            : LNAcquireSlotInRange(GFUsedSlots, LN_MAX_SLOTS, 0U, LN_QUICK_ACTION_SLOT_BASE);
+            : (isBanner
+                ? LNAcquireSlotInRange(GFUsedSlots, LN_MAX_SLOTS, 128U, LN_QUICK_ACTION_SLOT_BASE)
+                : LNAcquireSlotInRange(GFUsedSlots, LN_MAX_SLOTS, 0U, 128U));
         if (slot<0) return;
         binding=[GFFolderBinding new]; binding.slot=(uint32_t)slot; binding.token=-1;
         char name[128]; snprintf(name,sizeof(name),LN_STATE_SLOT_PREFIX "%u",binding.slot);
@@ -1040,9 +1050,10 @@ typedef struct GFHooks {
     BOOL installed;
 } GFHooks;
 static GFHooks GFMaterialHooks;
-static GFHooks GFNotifPlatter, GFNotifSummary, GFNotifAction, GFNotifToggle, GFNotifClearAll, GFNotifQuickAction;
+static GFHooks GFNotifPlatter, GFNotifSummary, GFNotifAction, GFNotifCellAction, GFNotifToggle, GFNotifClearAll, GFNotifQuickAction;
 static IMP I27LDOrigNotifHostingLayout, I27LDOrigNotifQuickSetSelected, I27LDOrigNotifListLayout;
-static IMP I27LDOrigCellDimTransform, I27LDOrigDimmableTransform, I27LDOrigShortLookTransform, I27LDOrigCellPrepareReuse;
+static IMP I27LDOrigCellDimTransform, I27LDOrigDimmableTransform, I27LDOrigShortLookTransform, I27LDOrigVCViewDimTransform;
+static IMP I27LDOrigCellSetTransform, I27LDOrigCellDidMoveToSuperview, I27LDOrigCellPrepareReuse;
 static IMP I27LDOrigDimBgSetAlpha, I27LDOrigDimBgSetHidden, I27LDOrigDimOverlaySetAlpha, I27LDOrigDimOverlaySetHidden;
 
 static BOOL I27LDNotifReadBool(id obj, const char *selName) {
@@ -1138,13 +1149,33 @@ static BOOL I27LDIsNotifPlatter(UIView *view) {
     }
     return !hasCell && !hasHosting && hasDimmable && hasShortLook;
 }
+static BOOL I27LDIsNotifBannerView(UIView *view) {
+    if (!view || [view class] != GFNotifPlatter.cls) return NO;
+    if (view.window) {
+        const char *winName = class_getName([view.window class]);
+        if (winName && strcmp(winName, "SBBannerWindow") == 0) return YES;
+    }
+    BOOL hasCell = NO, hasHosting = NO, hasDimmable = NO, hasShortLook = NO;
+    for (UIView *node = view.superview; node != nil; node = node.superview) {
+        const char *name = class_getName([node class]);
+        if (!name) continue;
+        if (strcmp(name, "SBSwitcherAppSuggestionBannerView") == 0) return NO;
+        if (strcmp(name, "BNContentViewControllerView") == 0) return YES;
+        if (strcmp(name, "NCNotificationListCell") == 0) hasCell = YES;
+        else if (strcmp(name, "NCNotificationListSupplementaryHostingView") == 0) hasHosting = YES;
+        else if (strcmp(name, "NCDimmableView") == 0) hasDimmable = YES;
+        else if (strcmp(name, "NCNotificationShortLookView") == 0) hasShortLook = YES;
+    }
+    return !hasCell && !hasHosting && hasDimmable && hasShortLook;
+}
 static BOOL I27LDIsNotifActionControl(UIView *view) {
     if (!view) return NO;
     Class cls = [view class];
-    if (cls == GFNotifAction.cls) {
+    if (cls == GFNotifAction.cls || (GFNotifCellAction.cls && cls == GFNotifCellAction.cls)) {
         UIView *buttons = I27LDNotifAncestor(view, "PLPlatterActionButtonsView");
         UIView *presenter = I27LDNotifAncestor(buttons, "PLActionButtonsPresentingView");
-        return I27LDNotifAncestor(presenter, "NCNotificationListCell") != nil;
+        if (I27LDNotifAncestor(presenter, "NCNotificationListCell") != nil) return YES;
+        return I27LDNotifAncestor(view, "NCNotificationListCell") != nil;
     }
     if (cls == GFNotifClearAll.cls) {
         return [view.accessibilityIdentifier isEqualToString:@"clear-all-button"];
@@ -1172,7 +1203,8 @@ static BOOL I27LDIsNotifView(UIView *view) {
     Class cls = [view class];
     if (cls == GFNotifQuickAction.cls) return YES;
     if (cls == GFNotifPlatter.cls || cls == GFNotifSummary.cls) return I27LDIsNotifPlatter(view);
-    if (cls == GFNotifAction.cls || cls == GFNotifToggle.cls || cls == GFNotifClearAll.cls) return I27LDIsNotifActionControl(view);
+    if (cls == GFNotifAction.cls || (GFNotifCellAction.cls && cls == GFNotifCellAction.cls) ||
+        cls == GFNotifToggle.cls || cls == GFNotifClearAll.cls) return I27LDIsNotifActionControl(view);
     return NO;
 }
 static BOOL I27LDNotifIsCapsuleControl(UIView *view) {
@@ -1219,7 +1251,7 @@ static UIView *I27LDNotifMaterial(UIView *view) {
         return match;
     }
     if (!matCls) return nil;
-    if (cls == GFNotifAction.cls) {
+    if (cls == GFNotifAction.cls || (GFNotifCellAction.cls && cls == GFNotifCellAction.cls)) {
         UIView *m = I27LDNotifReadView(view, "backgroundView");
         if (!m || ![m isKindOfClass:matCls] || m.superview != view) m = GFMaterial(view);
         if (!m || m.superview != view || I27LDNotifHasForegroundGraphic(m)) return nil;
@@ -1317,6 +1349,9 @@ static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress) {
         if (I27LDNotifIsClass(node, "NCNotificationListView")) break;
         UIView *ov = I27LDNotifReadIvarView(node, "_stackDimmingOverlayView");
         if (ov) I27LDNotifSuppressDimNode(ov, suppress);
+        UIView *sv = I27LDNotifReadView(node, "stackDimmingView");
+        if (!sv) sv = I27LDNotifReadIvarView(node, "_stackDimmingView");
+        if (sv) I27LDNotifSuppressDimNode(sv, suppress);
         UIView *bg = I27LDNotifReadView(node, "backgroundDimmingView");
         if (!bg) bg = I27LDNotifReadIvarView(node, "_backgroundDimmingView");
         if (bg) I27LDNotifSuppressDimNode(bg, suppress);
@@ -1391,6 +1426,9 @@ static void I27LDNotifSummaryTraits(UIView *s, SEL c, UITraitCollection *p) { I2
 static void I27LDNotifActionLayout(UIView *s, SEL c) { I27LDNotifNativeCallback(s, c, GFNotifAction.layout, nil, NO); }
 static void I27LDNotifActionWindow(UIView *s, SEL c) { I27LDNotifNativeCallback(s, c, GFNotifAction.window, nil, NO); }
 static void I27LDNotifActionTraits(UIView *s, SEL c, UITraitCollection *p) { I27LDNotifNativeCallback(s, c, GFNotifAction.traits, p, YES); }
+static void I27LDNotifCellActionLayout(UIView *s, SEL c) { I27LDNotifNativeCallback(s, c, GFNotifCellAction.layout, nil, NO); }
+static void I27LDNotifCellActionWindow(UIView *s, SEL c) { I27LDNotifNativeCallback(s, c, GFNotifCellAction.window, nil, NO); }
+static void I27LDNotifCellActionTraits(UIView *s, SEL c, UITraitCollection *p) { I27LDNotifNativeCallback(s, c, GFNotifCellAction.traits, p, YES); }
 static void I27LDNotifToggleLayout(UIView *s, SEL c) { I27LDNotifNativeCallback(s, c, GFNotifToggle.layout, nil, NO); }
 static void I27LDNotifToggleWindow(UIView *s, SEL c) { I27LDNotifNativeCallback(s, c, GFNotifToggle.window, nil, NO); }
 static void I27LDNotifToggleTraits(UIView *s, SEL c, UITraitCollection *p) { I27LDNotifNativeCallback(s, c, GFNotifToggle.traits, p, YES); }
@@ -1431,6 +1469,21 @@ static void I27LDNotifDimmableTransform(UIView *s, SEL c, CGAffineTransform t) {
 static void I27LDNotifShortLookTransform(UIView *s, SEL c, CGAffineTransform t) {
     ((void(*)(id,SEL,CGAffineTransform))I27LDOrigShortLookTransform)(s, c, t);
     I27LDNotifRecordStackTransform(s, t);
+}
+static void I27LDNotifVCViewDimTransform(UIView *s, SEL c, CGAffineTransform t) {
+    ((void(*)(id,SEL,CGAffineTransform))I27LDOrigVCViewDimTransform)(s, c, t);
+    I27LDNotifRecordStackTransform(s, t);
+}
+static void I27LDNotifCellSetTransform(UIView *s, SEL c, CGAffineTransform t) {
+    CGAffineTransform oldT = s ? s.transform : CGAffineTransformIdentity;
+    ((void(*)(id,SEL,CGAffineTransform))I27LDOrigCellSetTransform)(s, c, t);
+    if (!s || !NSThread.isMainThread || !I27LDNotifEnabled()) return;
+    if (CGAffineTransformEqualToTransform(oldT, t)) return;
+    I27LDNotifRecordStackTransform(s, t);
+}
+static void I27LDNotifCellDidMoveToSuperview(UIView *s, SEL c) {
+    ((void(*)(id,SEL))I27LDOrigCellDidMoveToSuperview)(s, c);
+    if (s && !s.superview && NSThread.isMainThread) I27LDNotifResetReuseSubtree(s, 0);
 }
 static void I27LDNotifResetReuseSubtree(UIView *root, unsigned depth) {
     if (!root || depth > 8) return;
@@ -1527,6 +1580,7 @@ static void GFInstallAllHooks(void) {
     GFInstall(&GFNotifPlatter,@"PLPlatterView",(IMP)I27LDNotifPlatterLayout,(IMP)I27LDNotifPlatterWindow,(IMP)I27LDNotifPlatterTraits);
     GFInstall(&GFNotifSummary,@"NCNotificationSummaryPlatterView",(IMP)I27LDNotifSummaryLayout,(IMP)I27LDNotifSummaryWindow,(IMP)I27LDNotifSummaryTraits);
     GFInstall(&GFNotifAction,@"PLPlatterActionButton",(IMP)I27LDNotifActionLayout,(IMP)I27LDNotifActionWindow,(IMP)I27LDNotifActionTraits);
+    GFInstall(&GFNotifCellAction,@"NCNotificationListCellActionButton",(IMP)I27LDNotifCellActionLayout,(IMP)I27LDNotifCellActionWindow,(IMP)I27LDNotifCellActionTraits);
     GFInstall(&GFNotifToggle,@"NCToggleControl",(IMP)I27LDNotifToggleLayout,(IMP)I27LDNotifToggleWindow,(IMP)I27LDNotifToggleTraits);
     GFInstall(&GFNotifClearAll,@"NCClickInteractionPresentedControl",(IMP)I27LDNotifClearAllLayout,(IMP)I27LDNotifClearAllWindow,(IMP)I27LDNotifClearAllTraits);
     GFInstall(&GFNotifQuickAction,@"CSQuickActionsButton",(IMP)I27LDNotifQuickLayout,(IMP)I27LDNotifQuickWindow,(IMP)I27LDNotifQuickTraits);
@@ -1535,9 +1589,12 @@ static void GFInstallAllHooks(void) {
     GFInstallOptionalVoid(NSClassFromString(@"NCNotificationListView"),@"layoutSubviews",(IMP)I27LDNotifListLayout,&I27LDOrigNotifListLayout);
     Class cellCls = NSClassFromString(@"NCNotificationListCell");
     GFInstallOptionalMethod(cellCls,@"configureStackDimmingForTransform:",3,(IMP)I27LDNotifCellDimTransform,&I27LDOrigCellDimTransform);
+    GFInstallOptionalMethod(cellCls,@"setTransform:",3,(IMP)I27LDNotifCellSetTransform,&I27LDOrigCellSetTransform);
+    GFInstallOptionalVoid(cellCls,@"didMoveToSuperview",(IMP)I27LDNotifCellDidMoveToSuperview,&I27LDOrigCellDidMoveToSuperview);
     GFInstallOptionalVoid(cellCls,@"prepareForReuse",(IMP)I27LDNotifCellPrepareReuse,&I27LDOrigCellPrepareReuse);
     GFInstallOptionalMethod(NSClassFromString(@"NCDimmableView"),@"configureStackDimmingForTransform:",3,(IMP)I27LDNotifDimmableTransform,&I27LDOrigDimmableTransform);
     GFInstallOptionalMethod(NSClassFromString(@"NCNotificationShortLookView"),@"configureStackDimmingForTransform:",3,(IMP)I27LDNotifShortLookTransform,&I27LDOrigShortLookTransform);
+    GFInstallOptionalMethod(NSClassFromString(@"NCNotificationViewControllerView"),@"configureStackDimmingForTransform:",3,(IMP)I27LDNotifVCViewDimTransform,&I27LDOrigVCViewDimTransform);
     Class dimBgCls = NSClassFromString(@"NCNotificationListStackBackgroundDimmingView");
     GFInstallOptionalMethod(dimBgCls,@"setAlpha:",3,(IMP)I27LDDimBgSetAlpha,&I27LDOrigDimBgSetAlpha);
     GFInstallOptionalMethod(dimBgCls,@"setHidden:",3,(IMP)I27LDDimBgSetHidden,&I27LDOrigDimBgSetHidden);

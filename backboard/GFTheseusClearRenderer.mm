@@ -528,7 +528,8 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                                   geometry->screenScale <= 4.0f)
         ? geometry->screenScale
         : mapping.pixelsPerPoint;
-    const uint32_t styleMode = (gActiveRenderSlot >= 160U) ? 2U : 1U;
+    const uint32_t styleMode = (gActiveRenderSlot >= 160U) ? 2U
+                             : (gActiveRenderSlot >= 128U ? 3U : 1U);
     const float shortSidePt = fminf(mapping.fullWidthPx, mapping.fullHeightPx) / pixelsPerPoint;
     const float fallbackRadiusPt = fminf(shortSidePt * 0.225f, 38.0f);
     float radiusPt = fallbackRadiusPt;
@@ -589,7 +590,9 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.glassScale.z = 1.0f;
             blurStepScale = 0.22f;
         } else {
-            uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
+            uniforms.glass.glassFace = isDark
+                ? simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f)
+                : simd_make_float4(0.06f, 1.04f, 1.06f, 1.0f);
             uniforms.glass.mergeParams.w *= 0.90f;
             uniforms.glass.chainInner.x *= 0.92f;
             // Extend refraction reach all the way to the vertical center of the card (full half-height),
@@ -603,12 +606,36 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.glassShadow.x = 0.048f;
             uniforms.glass.glassShadow.y = 0.14f;
             uniforms.glass.glassRim.w = 0.0f;
+            // Keep Dark Mode ultra-clear (white text is crisp), while lifting Light Mode frosted veil (0.26)
+            // so black text stays effortlessly legible even over dark red/black wallpapers.
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.12f, 0.15f, 0.19f, 0.11f)
-                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.10f);
+                : simd_make_float4(0.97f, 0.98f, 1.00f, 0.26f);
             uniforms.glass.glassScale.z = 0.0f;
-            blurStepScale = 0.25f;
+            blurStepScale = isDark ? 0.25f : 0.32f;
         }
+    } else if (styleMode == 3U) {
+        // Top Notification Banner (SBBannerWindow / NCDimmableView):
+        // lush frosted liquid glass (matched to QQ banner reference) so text stays razor-sharp over desktop icons.
+        uniforms.glass.glassFace = isDark
+            ? simd_make_float4(0.03f, 1.02f, 1.05f, 1.0f)
+            : simd_make_float4(0.06f, 1.04f, 1.05f, 1.0f);
+        uniforms.glass.mergeParams.w *= 0.60f;
+        uniforms.glass.chainInner.x *= 0.58f;
+        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.42f * pixelsPerPoint);
+        uniforms.glass.glassOuter.x *= 0.55f;
+        uniforms.glass.chromaticSpread = 0.35f;
+        uniforms.glass.glassHighlight.x *= 0.62f;
+        uniforms.glass.glassHighlight.y *= 0.68f;
+        uniforms.glass.glassHighlight.z *= 0.45f;
+        uniforms.glass.glassShadow.x = 0.042f;
+        uniforms.glass.glassShadow.y = 0.16f;
+        uniforms.glass.glassRim.w = 0.0f;
+        uniforms.glass.glassFaceFill = isDark
+            ? simd_make_float4(0.14f, 0.16f, 0.20f, 0.34f)
+            : simd_make_float4(0.96f, 0.97f, 0.99f, 0.44f);
+        uniforms.glass.glassScale.z = 0.0f;
+        blurStepScale = 0.85f;
     } else if (styleMode == 2U) {
         // Lock Screen Quick Action orbs (Flashlight / Camera): full-orb smooth lens refraction + soft non-chalky rim.
         uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);

@@ -1031,7 +1031,6 @@ static BOOL GFSignature(Method method, unsigned count) {
     if (count == 3) { method_getArgumentType(method,2,type,sizeof(type)); if (type[0] != '@') return NO; }
     return YES;
 }
-static BOOL GFLibraryLayerClassInstalled = NO;
 
 typedef struct GFHooks {
     __unsafe_unretained Class cls;

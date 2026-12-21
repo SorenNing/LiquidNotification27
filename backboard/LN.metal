@@ -868,7 +868,7 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
     float band = 0.0;
     float3 outside = back;
     float3 restore = float3(0.0);
-    if (coverage < 1.0) {
+    if (coverage < 1.0 && !GF_FAST_CLEAR) {
         float drop = 0.0;
         if (params.glassShadow.y > 0.0) {
             float dropD = glassFrameDistance(p - float2(0.0, params.glassShadow.w), center, halfSize, params, mergeShapes, mergeCount, mergeK);
@@ -883,16 +883,14 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
         }
         float3 lowered = min(glassFace(halfBack, params), halfBack);
         outside = (1.0 - drop) * mix(halfBack, lowered, band);
-        if (!GF_FAST_CLEAR) {
-            restore = (1.0 - coverage) * (1.0 - drop) * (1.0 - band) * (back - halfBack);
-        }
+        restore = (1.0 - coverage) * (1.0 - drop) * (1.0 - band) * (back - halfBack);
     }
 
     float3 color = mix(outside, inside, coverage);
     // Smooth inner-bevel left & right side dark rim only (never 360°):
-    // placed safely inside the SDF interior (s = -frameD in 0..1.85pt) so iOS continuous
-    // superellipse corner masks never chew the dark line into dashed fragments, while smoothly
-    // tapering along corner normal curvature.
+    // with chainWarp.z == 0 and no outer drop/band gutter in GF_FAST_CLEAR,
+    // the dark rim stays strictly inside the continuous superellipse mask with zero corner stairstepping.
+    float yNormSubdued = clamp((p.y - (center.y - halfSize.y)) / max(2.0f * halfSize.y, 1.0f), 0.0f, 1.0f);
     if (!generation26 && params.glassRim.w != 0.0 && s > -fw && s < 2.2 * px + fw) {
         float c = cos(max(params.glassRim.y, 0.01));
         float depthMask = smoothstep(-fw, 0.45 * px, s) * (1.0 - smoothstep(0.65 * px, 1.85 * px, s));
@@ -904,6 +902,9 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
             sideBand += v;
         }
         sideBand = clamp(sideBand, 0.0, 1.0) * depthMask;
+        if (params.glassScale.z > 0.5f) {
+            sideBand *= smoothstep(0.55f, 0.82f, yNormSubdued);
+        }
         if (sideBand > 0.0) {
             color *= 1.0 + params.glassRim.w * sideBand * (3.0 - 2.0 * color);
         }
@@ -925,6 +926,11 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, up)
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, -up));
         if (light > 0.0) {
+            if (params.glassScale.z > 0.5f) {
+                // Fade out ONLY the hidden top border of rear stacked cards so it never leaks through the front card,
+                // while keeping 100% full bright glass rim on the exposed bottom tail.
+                light *= smoothstep(0.62f, 0.86f, yNormSubdued);
+            }
             float3 baseClamped = clamp(color, 0.0, 1.0);
             float3 glowed = clamp(color + light * (glassVibrancy(color, params.glassHighlight) - color), 0.0, 1.0);
             color = mix(baseClamped, glowed, 0.65f);

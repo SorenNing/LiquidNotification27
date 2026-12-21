@@ -569,8 +569,10 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
     }
     float blurStepScale = 0.72f;
     if (styleMode == 1U) {
-        // 0.1.20: crystal-clear liquid glass for both Light & Dark modes, crisp white top/bottom rim glow,
-        // smooth inner-bevel left/right side dark rim, and natural stacked rear cards.
+        // 0.1.21: eliminate 0.8pt outer gutter (chainWarp.z = 0, glassShadow.y = 0) so superellipse
+        // masks never clip outer shadow into jagged corner dots; keep normal rear tail glass while
+        // fading only the hidden top border (glassScale.z = 1.0f) so rear rim never leaks through front card.
+        uniforms.glass.chainWarp.z = 0.0f;
         if (gActiveRenderSubdued) {
             uniforms.glass.glassFace = simd_make_float4(0.03f, 1.02f, 1.05f, 1.0f);
             uniforms.glass.mergeParams.w *= 0.55f;
@@ -582,12 +584,12 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.glassHighlight.y *= 0.90f;
             uniforms.glass.glassHighlight.z *= 0.75f;
             uniforms.glass.glassShadow.x = 0.040f;
-            uniforms.glass.glassShadow.y = 0.10f;
+            uniforms.glass.glassShadow.y = 0.0f;
             uniforms.glass.glassRim.w = -0.16f;
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.11f, 0.14f, 0.18f, 0.09f)
                 : simd_make_float4(0.96f, 0.98f, 1.00f, 0.08f);
-            uniforms.glass.glassScale.z = 0.0f;
+            uniforms.glass.glassScale.z = 1.0f;
             blurStepScale = 0.25f;
         } else {
             uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
@@ -600,7 +602,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.glassHighlight.y *= 1.00f;
             uniforms.glass.glassHighlight.z *= 0.85f;
             uniforms.glass.glassShadow.x = 0.048f;
-            uniforms.glass.glassShadow.y = 0.14f;
+            uniforms.glass.glassShadow.y = 0.0f;
             uniforms.glass.glassRim.w = -0.18f;
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.12f, 0.15f, 0.19f, 0.11f)
@@ -610,28 +612,31 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         }
     } else if (styleMode == 3U) {
         // Top Notification Banner (SBBannerWindow / NCDimmableView):
-        // creamy half-res 2-pass Gaussian frost (zero macro-block grain) + matching smooth left/right side rim.
+        // creamy half-res 2-pass Gaussian frost + slightly brighter white veil (0.52/0.38) +
+        // slightly richer edge refraction (0.78x) + zero outer gutter jagged corner fringe.
+        uniforms.glass.chainWarp.z = 0.0f;
         uniforms.glass.glassFace = isDark
-            ? simd_make_float4(0.03f, 1.02f, 1.05f, 1.0f)
-            : simd_make_float4(0.05f, 1.03f, 1.05f, 1.0f);
-        uniforms.glass.mergeParams.w *= 0.60f;
-        uniforms.glass.chainInner.x *= 0.58f;
-        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.42f * pixelsPerPoint);
-        uniforms.glass.glassOuter.x *= 0.55f;
-        uniforms.glass.chromaticSpread = 0.35f;
+            ? simd_make_float4(0.035f, 1.02f, 1.05f, 1.0f)
+            : simd_make_float4(0.065f, 1.035f, 1.05f, 1.0f);
+        uniforms.glass.mergeParams.w *= 0.78f;
+        uniforms.glass.chainInner.x *= 0.78f;
+        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.48f * pixelsPerPoint);
+        uniforms.glass.glassOuter.x *= 0.72f;
+        uniforms.glass.chromaticSpread = 0.45f;
         uniforms.glass.glassHighlight.x *= 0.98f;
         uniforms.glass.glassHighlight.y *= 1.00f;
         uniforms.glass.glassHighlight.z *= 0.85f;
         uniforms.glass.glassShadow.x = 0.042f;
-        uniforms.glass.glassShadow.y = 0.16f;
+        uniforms.glass.glassShadow.y = 0.0f;
         uniforms.glass.glassRim.w = -0.18f;
         uniforms.glass.glassFaceFill = isDark
-            ? simd_make_float4(0.14f, 0.16f, 0.20f, 0.34f)
-            : simd_make_float4(0.96f, 0.97f, 0.99f, 0.44f);
+            ? simd_make_float4(0.15f, 0.17f, 0.21f, 0.38f)
+            : simd_make_float4(0.97f, 0.98f, 1.00f, 0.52f);
         uniforms.glass.glassScale.z = 0.0f;
         blurStepScale = 0.65f;
     } else if (styleMode == 2U) {
         // Lock Screen Quick Action orbs (Flashlight / Camera): full-orb smooth lens refraction + crisp highlight & side rim.
+        uniforms.glass.chainWarp.z = 0.0f;
         uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
         uniforms.glass.mergeParams.w *= 0.85f;
         uniforms.glass.chainInner.x *= 0.88f;
@@ -642,7 +647,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         uniforms.glass.glassHighlight.y *= 1.02f;
         uniforms.glass.glassHighlight.z *= 0.88f;
         uniforms.glass.glassShadow.x = 0.045f;
-        uniforms.glass.glassShadow.y = 0.15f;
+        uniforms.glass.glassShadow.y = 0.0f;
         uniforms.glass.glassRim.w = -0.16f;
         uniforms.glass.glassFaceFill = isDark
             ? simd_make_float4(0.14f, 0.17f, 0.21f, 0.12f)

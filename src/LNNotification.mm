@@ -16,7 +16,7 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
-static char I27LDQuickHiddenKey, I27LDQuickSizedKey;
+static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDGroupedContentHiddenKey, I27LDOrigCornerCurveKey;
 static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
@@ -52,6 +52,9 @@ static BOOL I27LDNotifIsPureDimView(UIView *view);
 static void I27LDNotifSuppressDimNode(UIView *dimView, BOOL suppress);
 static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress);
 static BOOL I27LDNotifIsSubdued(UIView *view);
+static BOOL I27LDNotifIsGroupedRearCard(UIView *view);
+static void I27LDNotifSyncGroupedContent(UIView *view, BOOL hide);
+static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply);
 static void I27LDNotifScanHosting(UIView *root, unsigned depth);
 static void I27LDNotifScanList(UIView *root, unsigned depth);
 static void I27LDNotifNativeCallback(UIView *s, SEL c, IMP original, UITraitCollection *previous, BOOL hasPrevious);
@@ -829,6 +832,12 @@ static void GFRestore(GFFolderBinding *binding) {
     }
     binding.packed=0;
     UIView *owner=binding.owner;
+    if (binding.backdrop) I27LDNotifApplyCircularCurve(binding.backdrop, NO);
+    if (binding.material) I27LDNotifApplyCircularCurve(binding.material.layer, NO);
+    if (owner) {
+        I27LDNotifApplyCircularCurve(owner.layer, NO);
+        I27LDNotifSyncGroupedContent(owner, NO);
+    }
     if (owner && objc_getAssociatedObject(owner,&GFBindingKey)==binding)
         objc_setAssociatedObject(owner,&GFBindingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -899,7 +908,10 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     }
     if (!layer) layer = GFNativeBackdrop(material);
     const BOOL notifSubdued = (isNotif && !isQuick) ? I27LDNotifIsSubdued(view) : NO;
-    if (isNotif && !isQuick) I27LDNotifReconcileDimming(view, YES);
+    if (isNotif && !isQuick) {
+        I27LDNotifReconcileDimming(view, YES);
+        I27LDNotifSyncGroupedContent(view, I27LDNotifIsGroupedRearCard(view));
+    }
     if (!layer || CGRectIsEmpty(layer.bounds)) {
 
         GFDefer(view,lifecycle); return;
@@ -1024,7 +1036,13 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
         GFCancelRetry(lifecycle);
         // Do not restore the outgoing native layer while UIKit may still be
         // cross-fading it. The bounded retirement above releases its IPC slot.
-        if (isQuick) I27LDNotifSyncQuickOverlays(material, layer, YES);
+        if (isQuick) {
+            I27LDNotifSyncQuickOverlays(material, layer, YES);
+        } else {
+            I27LDNotifApplyCircularCurve(layer, YES);
+            I27LDNotifApplyCircularCurve(material.layer, YES);
+            I27LDNotifApplyCircularCurve(view.layer, YES);
+        }
         
                 binding.lastLayerSize = size;
         binding.lastLayerCornerRadius = rawLayerRadius;
@@ -1385,6 +1403,60 @@ static BOOL I27LDNotifIsSubdued(UIView *view) {
         node = parent;
     }
     return NO;
+}
+static BOOL I27LDNotifIsGroupedRearCard(UIView *view) {
+    if (!view || !view.window) return NO;
+    if (I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view) || I27LDIsNotifBannerView(view)) return NO;
+    BOOL hasRearSignal = NO;
+    UIView *node = view;
+    for (unsigned depth = 0; depth < 10 && node != nil; ++depth) {
+        NSNumber *recordedScale = objc_getAssociatedObject(node, &I27LDStackScaleKey);
+        if (recordedScale && [recordedScale doubleValue] < 0.992) hasRearSignal = YES;
+        if (I27LDNotifReadBool(node, "isHiddenBelowStack")) hasRearSignal = YES;
+        CGAffineTransform t = node.transform;
+        if (MIN(hypot(t.a, t.b), hypot(t.c, t.d)) < 0.992) hasRearSignal = YES;
+        if (node.alpha < 0.05) hasRearSignal = YES;
+        UIView *parent = node.superview;
+        if (!parent) break;
+        if (I27LDNotifIsClass(parent, "NCNotificationListView")) {
+            if (I27LDNotifReadBool(parent, "isGrouped") && hasRearSignal) return YES;
+        }
+        node = parent;
+    }
+    return NO;
+}
+static void I27LDNotifSyncGroupedContent(UIView *view, BOOL hide) {
+    if (!view || I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view)) return;
+    UIView *content = I27LDNotifReadView(view, "customContentView");
+    if (!content) return;
+    BOOL hiddenByUs = [objc_getAssociatedObject(content, &I27LDGroupedContentHiddenKey) boolValue];
+    if (hide) {
+        if (!hiddenByUs) {
+            objc_setAssociatedObject(content, &I27LDGroupedContentHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (content.layer.opacity > 0.001f) content.layer.opacity = 0.0f;
+    } else if (hiddenByUs) {
+        objc_setAssociatedObject(content, &I27LDGroupedContentHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        content.layer.opacity = 1.0f;
+    }
+}
+static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply) {
+    if (!layer) return;
+    if (apply) {
+        if (layer.cornerRadius <= 0.5) return;
+        if (![layer.cornerCurve isEqualToString:kCACornerCurveCircular]) {
+            if (!objc_getAssociatedObject(layer, &I27LDOrigCornerCurveKey)) {
+                objc_setAssociatedObject(layer, &I27LDOrigCornerCurveKey, layer.cornerCurve ?: kCACornerCurveContinuous, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            }
+            layer.cornerCurve = kCACornerCurveCircular;
+        }
+    } else {
+        NSString *orig = objc_getAssociatedObject(layer, &I27LDOrigCornerCurveKey);
+        if (orig) {
+            objc_setAssociatedObject(layer, &I27LDOrigCornerCurveKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            layer.cornerCurve = orig;
+        }
+    }
 }
 static void I27LDNotifScanHosting(UIView *root, unsigned depth) {
     if (!root || depth > 3) return;

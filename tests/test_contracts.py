@@ -15,7 +15,7 @@ assert plistlib.loads((p / 'src/Filter.plist').read_bytes()) == {'Filter': {'Bun
 assert plistlib.loads((p / 'backboard/Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.backboardd']}}
 
 control = dict(line.split(': ', 1) for line in (p / 'control').read_text().splitlines() if line)
-assert control['Version'] == json.loads((p / 'packaging/config.json').read_text())['version'] == '0.1.15'
+assert control['Version'] == json.loads((p / 'packaging/config.json').read_text())['version'] == '0.1.16'
 assert control['Author'] == 'Ning' and control['Maintainer'] == 'Ning'
 assert control['Depends'] == 'mobilesubstrate, firmware (>= 17.0)'
 
@@ -37,15 +37,15 @@ for marker in (
     'NCNotificationListCell', 'configureStackDimmingForTransform:', 'prepareForReuse',
     'NCNotificationListStackBackgroundDimmingView', 'NCNotificationListStackDimmingOverlayView',
     'disablesOccludedBackdropBlurs', 'I27LDNotifReconcileDimming', 'I27LDNotifIsSubdued',
-    'I27LDNotifSyncSubduedContent',
 ):
     assert marker in sb, f'Missing SpringBoard marker: {marker}'
 
+assert 'I27LDNotifSyncSubduedContent' not in sb
 assert 'gActiveRenderSlot >= 160U' in bb_rnd
 assert 'if (styleMode == 1U)' in bb_rnd and 'else if (styleMode == 2U)' in bb_rnd
-assert '0.0f, 1.0f, 1.06f, 1.0f' in bb_rnd and 'glassScale.z = 1.0f' in bb_rnd
-assert '0.030f' in bb_rnd and '0.018f' in bb_rnd and '0.028f' in bb_rnd
+assert 'blurStepScale > 0.01f' in bb_rnd and 'blurStepScale = 0.0f;' in bb_rnd and 'glassScale.z = 1.0f' in bb_rnd
+assert '0.075f' in bb_rnd and '0.032f' in bb_rnd and '0.068f' in bb_rnd
 assert 'params.glassScale.z > 0.5f' in metal
 assert 'glassQuarterDown4x4' in metal and 'glassQuarterBlurH' in metal and 'glassQuarterBlurV' in metal
 assert 'LN_MAX_SLOTS' in bb_reg and 'LN_GUARD_PATH' in bb_reg
-print('Notification 27 0.1.15 Metal pipeline contracts OK')
+print('Notification 27 0.1.16 Metal pipeline contracts OK')

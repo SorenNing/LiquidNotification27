@@ -906,6 +906,7 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
                 + glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, -dot(n, float2(-M_SQRT1_2_F, -M_SQRT1_2_F))))
             : (glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, up)
                 + glassLight(s, fw, lineHeight, GLASS_LINE_COS, 0.0, GLASS_LINE_CURVATURE, -up)
+                + 0.28f * glassLight(s, fw, lineHeight, 0.0, 0.0, 0.0, 1.0)
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, up)
                 + glassLight(s, fw, glowHeight, GLASS_GLOW_COS, GLASS_GLOW_REMAP, -1.0, -up));
         if (light > 0.0) {

@@ -582,7 +582,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.glassHighlight.z *= 0.32f;
             uniforms.glass.glassShadow.x = 0.025f;
             uniforms.glass.glassShadow.y = 0.06f;
-            uniforms.glass.glassRim.w = -0.08f;
+            uniforms.glass.glassRim.w = 0.0f;
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.10f, 0.12f, 0.16f, 0.04f)
                 : simd_make_float4(0.96f, 0.98f, 1.00f, 0.03f);
@@ -602,7 +602,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.glassHighlight.z *= 0.45f;
             uniforms.glass.glassShadow.x = 0.048f;
             uniforms.glass.glassShadow.y = 0.14f;
-            uniforms.glass.glassRim.w = -0.14f;
+            uniforms.glass.glassRim.w = 0.0f;
             uniforms.glass.glassFaceFill = isDark
                 ? simd_make_float4(0.12f, 0.15f, 0.19f, 0.11f)
                 : simd_make_float4(0.96f, 0.98f, 1.00f, 0.10f);
@@ -622,7 +622,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         uniforms.glass.glassHighlight.z *= 0.48f;
         uniforms.glass.glassShadow.x = 0.045f;
         uniforms.glass.glassShadow.y = 0.15f;
-        uniforms.glass.glassRim.w = -0.13f;
+        uniforms.glass.glassRim.w = 0.0f;
         uniforms.glass.glassFaceFill = isDark
             ? simd_make_float4(0.14f, 0.17f, 0.21f, 0.12f)
             : simd_make_float4(0.95f, 0.97f, 1.00f, 0.10f);

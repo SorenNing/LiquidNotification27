@@ -242,7 +242,7 @@ static void GFRestoreConfiguration(CALayer *layer, NSDictionary *configuration) 
         [CATransaction setDisableActions:YES];
         [CATransaction setCompletionBlock:^{
             dispatch_async(dispatch_get_main_queue(),^{
-                GFFolderReleaseSlot(GFUsedSlots, LN_MAX_SLOTS, slot);
+                LNReleaseSlot(GFUsedSlots, LN_MAX_SLOTS, slot);
             });
         }];
         if (token >= 0) {
@@ -722,8 +722,6 @@ static NSHashTable<UIView *> *GFSeen(void) {
     dispatch_once(&once, ^{ seen = [NSHashTable weakObjectsHashTable]; });
     return seen;
 }
-static BOOL GFPreferencesLoaded = NO;
-static BOOL GFEnabledCache = YES;
 static uint64_t GFReadyState(void) {
     static int token = -1;
     static BOOL cached = NO;

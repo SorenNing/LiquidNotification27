@@ -16,7 +16,7 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
-static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDGroupedContentHiddenKey, I27LDOrigCornerCurveKey;
+static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDGroupedContentHiddenKey, I27LDOrigCornerCurveKey, I27LDOcclusionMaskKey;
 static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
@@ -55,6 +55,10 @@ static BOOL I27LDNotifIsSubdued(UIView *view);
 static BOOL I27LDNotifIsGroupedRearCard(UIView *view);
 static void I27LDNotifSyncGroupedContent(UIView *view, BOOL hide);
 static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply);
+static UIView *I27LDNotifFindPlatterInSubtree(UIView *root, unsigned depth);
+static CGFloat I27LDNotifNodeScale(UIView *node);
+static void I27LDNotifClearOcclusionMask(UIView *material);
+static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material);
 static void I27LDNotifScanHosting(UIView *root, unsigned depth);
 static void I27LDNotifScanList(UIView *root, unsigned depth);
 static void I27LDNotifNativeCallback(UIView *s, SEL c, IMP original, UITraitCollection *previous, BOOL hasPrevious);
@@ -833,7 +837,10 @@ static void GFRestore(GFFolderBinding *binding) {
     binding.packed=0;
     UIView *owner=binding.owner;
     if (binding.backdrop) I27LDNotifApplyCircularCurve(binding.backdrop, NO);
-    if (binding.material) I27LDNotifApplyCircularCurve(binding.material.layer, NO);
+    if (binding.material) {
+        I27LDNotifApplyCircularCurve(binding.material.layer, NO);
+        I27LDNotifClearOcclusionMask(binding.material);
+    }
     if (owner) {
         I27LDNotifApplyCircularCurve(owner.layer, NO);
         I27LDNotifSyncGroupedContent(owner, NO);
@@ -910,7 +917,8 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     const BOOL notifSubdued = (isNotif && !isQuick) ? I27LDNotifIsSubdued(view) : NO;
     if (isNotif && !isQuick) {
         I27LDNotifReconcileDimming(view, YES);
-        I27LDNotifSyncGroupedContent(view, I27LDNotifIsGroupedRearCard(view));
+        I27LDNotifSyncGroupedContent(view, notifSubdued);
+        I27LDNotifSyncOcclusionMask(view, material);
     }
     if (!layer || CGRectIsEmpty(layer.bounds)) {
 
@@ -1437,6 +1445,118 @@ static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply) {
             layer.cornerCurve = orig;
         }
     }
+}
+static UIView *I27LDNotifFindPlatterInSubtree(UIView *root, unsigned depth) {
+    if (!root || depth > 6) return nil;
+    if (GFNotifPlatter.cls && [root isKindOfClass:GFNotifPlatter.cls] && I27LDIsNotifPlatter(root)) {
+        return root;
+    }
+    for (UIView *sub in root.subviews) {
+        UIView *hit = I27LDNotifFindPlatterInSubtree(sub, depth + 1);
+        if (hit) return hit;
+    }
+    return nil;
+}
+static CGFloat I27LDNotifNodeScale(UIView *node) {
+    if (!node) return 1.0;
+    CGFloat s = 1.0;
+    NSNumber *rec = objc_getAssociatedObject(node, &I27LDStackScaleKey);
+    if (rec) s = MIN(s, [rec doubleValue]);
+    CGAffineTransform t = node.transform;
+    s = MIN(s, MIN(hypot(t.a, t.b), hypot(t.c, t.d)));
+    return s;
+}
+static void I27LDNotifClearOcclusionMask(UIView *material) {
+    if (!material) return;
+    CAShapeLayer *mask = objc_getAssociatedObject(material, &I27LDOcclusionMaskKey);
+    if (!mask) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (material.layer.mask == mask) material.layer.mask = nil;
+    [CATransaction commit];
+    objc_setAssociatedObject(material, &I27LDOcclusionMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material) {
+    if (!view || !material || !view.window || CGRectIsEmpty(material.bounds)) {
+        I27LDNotifClearOcclusionMask(material);
+        return;
+    }
+    if (I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view) || I27LDIsNotifBannerView(view)) {
+        I27LDNotifClearOcclusionMask(material);
+        return;
+    }
+    // Find enclosing grouped NCNotificationListView and our direct child cell inside it.
+    UIView *listView = nil;
+    UIView *rearCell = nil;
+    CGFloat rearScale = 1.0;
+    BOOL rearHidden = NO;
+    UIView *node = view;
+    for (unsigned depth = 0; depth < 10 && node != nil; ++depth) {
+        rearScale = MIN(rearScale, I27LDNotifNodeScale(node));
+        if (I27LDNotifReadBool(node, "isHiddenBelowStack")) rearHidden = YES;
+        UIView *parent = node.superview;
+        if (!parent) break;
+        if (I27LDNotifIsClass(parent, "NCNotificationListView")) {
+            if (I27LDNotifReadBool(parent, "isGrouped")) {
+                listView = parent;
+                rearCell = node;
+                break;
+            }
+        }
+        node = parent;
+    }
+    if (!listView || !rearCell || (rearScale >= 0.992 && !rearHidden)) {
+        I27LDNotifClearOcclusionMask(material);
+        return;
+    }
+    // Locate the single best-overlapping front card strictly in front of rearCell (larger scale or higher zPosition).
+    const CGRect rearBounds = material.bounds;
+    CGRect bestFrontRect = CGRectZero;
+    CGFloat bestFrontRadius = 22.0;
+    CGFloat bestOverlapArea = 0.0;
+    for (UIView *sib in listView.subviews) {
+        if (sib == rearCell || sib.hidden || sib.alpha < 0.05) continue;
+        CGFloat sibScale = I27LDNotifNodeScale(sib);
+        BOOL inFront = (sibScale > rearScale + 0.005) ||
+                       (fabs(sibScale - rearScale) <= 0.005 && sib.layer.zPosition > rearCell.layer.zPosition + 0.01);
+        if (!inFront) continue;
+        UIView *sibPlatter = I27LDNotifFindPlatterInSubtree(sib, 0);
+        if (!sibPlatter || sibPlatter == view) continue;
+        UIView *sibMat = I27LDNotifMaterial(sibPlatter);
+        if (!sibMat || CGRectIsEmpty(sibMat.bounds)) continue;
+        CGRect fRect = [sibMat convertRect:sibMat.bounds toView:material];
+        CGRect inter = CGRectIntersection(fRect, rearBounds);
+        if (CGRectIsNull(inter) || inter.size.width < rearBounds.size.width * 0.5 || inter.size.height < 4.0) continue;
+        CGFloat area = inter.size.width * inter.size.height;
+        if (area > bestOverlapArea) {
+            bestOverlapArea = area;
+            bestFrontRect = fRect;
+            CGFloat rad = sibMat.layer.cornerRadius;
+            if (rad <= 0.5) rad = GFNativeRadius(sibPlatter, sibMat);
+            if (rad <= 0.5) rad = MIN(23.5, MIN(fRect.size.width, fRect.size.height) * 0.28);
+            bestFrontRadius = MIN(rad, MIN(fRect.size.width, fRect.size.height) * 0.5);
+        }
+    }
+    if (bestOverlapArea <= 0.0) {
+        I27LDNotifClearOcclusionMask(material);
+        return;
+    }
+    // Exact geometric subtraction: rearBounds minus front card's rounded rect (EvenOdd single-hole mask).
+    UIBezierPath *path = [UIBezierPath bezierPathWithRect:rearBounds];
+    [path appendPath:[UIBezierPath bezierPathWithRoundedRect:bestFrontRect cornerRadius:bestFrontRadius]];
+    CAShapeLayer *mask = objc_getAssociatedObject(material, &I27LDOcclusionMaskKey);
+    if (!mask) {
+        if (material.layer.mask != nil) return; // Never clobber an unrelated system mask.
+        mask = [CAShapeLayer layer];
+        mask.fillRule = kCAFillRuleEvenOdd;
+        objc_setAssociatedObject(material, &I27LDOcclusionMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    mask.frame = rearBounds;
+    mask.path = path.CGPath;
+    if (material.layer.mask != mask) material.layer.mask = mask;
+    [CATransaction commit];
 }
 static void I27LDNotifScanHosting(UIView *root, unsigned depth) {
     if (!root || depth > 3) return;

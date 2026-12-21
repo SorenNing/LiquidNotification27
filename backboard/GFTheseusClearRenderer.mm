@@ -568,18 +568,18 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
     }
     float blurStepScale = 0.72f;
     if (styleMode == 1U) {
-        // Option A (1:1 QQ Music reference): crisp 0.85pt hairline rim + whisper-light 0.25 fluid softening
-        // + even translucent crystal sheen + restrained edge refraction & soft drop shadow.
+        // Option A refined (0.1.19): crisp 0.85pt rim + whisper-light 0.25 fluid softening +
+        // graceful edge refraction bend (matching QQ Music ref boxes) + toned-down non-chalky rim highlight.
         if (gActiveRenderSubdued) {
             uniforms.glass.glassFace = simd_make_float4(0.015f, 1.01f, 1.04f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.28f;
-            uniforms.glass.chainInner.x *= 0.26f;
-            uniforms.glass.chainInner.y *= 0.46f;
-            uniforms.glass.glassOuter.x *= 0.26f;
+            uniforms.glass.mergeParams.w *= 0.42f;
+            uniforms.glass.chainInner.x *= 0.40f;
+            uniforms.glass.chainInner.y *= 0.62f;
+            uniforms.glass.glassOuter.x *= 0.38f;
             uniforms.glass.chromaticSpread = 0.0f;
-            uniforms.glass.glassHighlight.x *= 0.65f;
-            uniforms.glass.glassHighlight.y *= 0.65f;
-            uniforms.glass.glassHighlight.z *= 0.65f;
+            uniforms.glass.glassHighlight.x *= 0.42f;
+            uniforms.glass.glassHighlight.y *= 0.45f;
+            uniforms.glass.glassHighlight.z *= 0.32f;
             uniforms.glass.glassShadow.x = 0.025f;
             uniforms.glass.glassShadow.y = 0.06f;
             uniforms.glass.glassRim.w = -0.08f;
@@ -590,14 +590,14 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             blurStepScale = 0.22f;
         } else {
             uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.45f;
-            uniforms.glass.chainInner.x *= 0.42f;
-            uniforms.glass.chainInner.y *= 0.60f;
-            uniforms.glass.glassOuter.x *= 0.42f;
-            uniforms.glass.chromaticSpread = 0.30f;
-            uniforms.glass.glassHighlight.x *= 1.18f;
-            uniforms.glass.glassHighlight.y *= 1.18f;
-            uniforms.glass.glassHighlight.z *= 1.18f;
+            uniforms.glass.mergeParams.w *= 0.88f;
+            uniforms.glass.chainInner.x *= 0.88f;
+            uniforms.glass.chainInner.y *= 0.95f;
+            uniforms.glass.glassOuter.x *= 0.80f;
+            uniforms.glass.chromaticSpread = 0.55f;
+            uniforms.glass.glassHighlight.x *= 0.62f;
+            uniforms.glass.glassHighlight.y *= 0.68f;
+            uniforms.glass.glassHighlight.z *= 0.45f;
             uniforms.glass.glassShadow.x = 0.048f;
             uniforms.glass.glassShadow.y = 0.14f;
             uniforms.glass.glassRim.w = -0.14f;
@@ -608,15 +608,15 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             blurStepScale = 0.25f;
         }
     } else if (styleMode == 2U) {
-        // Lock Screen Quick Action orbs (Flashlight / Camera): crisp 0.85pt rim + 0.24 light fluid softening.
+        // Lock Screen Quick Action orbs (Flashlight / Camera): graceful orb refraction + soft non-chalky rim.
         uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
-        uniforms.glass.mergeParams.w *= 0.50f;
-        uniforms.glass.chainInner.x *= 0.48f;
-        uniforms.glass.glassOuter.x *= 0.48f;
-        uniforms.glass.chromaticSpread = 0.35f;
-        uniforms.glass.glassHighlight.x *= 1.22f;
-        uniforms.glass.glassHighlight.y *= 1.22f;
-        uniforms.glass.glassHighlight.z *= 1.22f;
+        uniforms.glass.mergeParams.w *= 0.85f;
+        uniforms.glass.chainInner.x *= 0.85f;
+        uniforms.glass.glassOuter.x *= 0.78f;
+        uniforms.glass.chromaticSpread = 0.55f;
+        uniforms.glass.glassHighlight.x *= 0.66f;
+        uniforms.glass.glassHighlight.y *= 0.70f;
+        uniforms.glass.glassHighlight.z *= 0.48f;
         uniforms.glass.glassShadow.x = 0.045f;
         uniforms.glass.glassShadow.y = 0.15f;
         uniforms.glass.glassRim.w = -0.13f;

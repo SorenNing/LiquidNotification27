@@ -889,10 +889,10 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
     float3 color = mix(outside, inside, coverage);
     // Smooth inner-bevel left & right side dark rim only (never 360°):
     // with cornerCurve aligned to circular SDF and chainWarp.z == 0,
-    // place sideBand flush at 0..1.15pt inside the true edge with zero corner stairstepping.
-    if (!generation26 && params.glassRim.w != 0.0 && s > -fw && s < 1.5 * px + fw) {
+    // place sideBand flush at 0..1.35pt inside the true edge with zero corner stairstepping.
+    if (!generation26 && params.glassRim.w != 0.0 && s > -fw && s < 1.6 * px + fw) {
         float c = cos(max(params.glassRim.y, 0.01));
-        float depthMask = smoothstep(-fw, 0.25 * px, s) * (1.0 - smoothstep(0.45 * px, 1.15 * px, s));
+        float depthMask = smoothstep(-fw, 0.20 * px, s) * (1.0 - smoothstep(0.60 * px, 1.35 * px, s));
         float sideBand = 0.0;
         for (int side = 0; side < 2; side++) {
             float facing = (side == 0) ? n.x : -n.x;
@@ -1168,19 +1168,6 @@ fragment half4 glassRenderFragment(
             return half4(sourceTexture.sample(textureSampler, srcUV).rgb, 1.0h);
         }
 
-        // Stacked rear cards (glassScale.z > 0.5): output pure un-warped live backdrop
-        // across the upper ~72% covered by the front card so zero rear white veil,
-        // refraction, or rim border ever leaks through the front card's glass;
-        // smoothly blend in full liquid glass across the exposed bottom tail (0.72..0.84).
-        float tailMask = 1.0f;
-        if (params.glassScale.z > 0.5f) {
-            float yNorm = clamp((pixelPos.y - (center.y - halfSize.y)) / max(2.0f * halfSize.y, 1.0f), 0.0f, 1.0f);
-            tailMask = smoothstep(0.72f, 0.84f, yNorm);
-            if (tailMask <= 0.001f) {
-                return half4(sourceTexture.sample(textureSampler, srcUV).rgb, 1.0h);
-            }
-        }
-
         float px = max(params.glassScale.x, 0.5);
         float rimD = dist + params.chainWarp.z;
         float glowHeight = GLASS_GLOW_HEIGHT_PT * px;
@@ -1226,25 +1213,16 @@ fragment half4 glassRenderFragment(
                 float ring = GLASS_RING_AMOUNT * (glassNormalCDF(-ringD / sigma) - glassNormalCDF((-GLASS_RING_WIDTH_PT * px - ringD) / sigma));
                 body *= 1.0 - params.glassShadow.x * clamp(ring, 0.0, 1.0);
             }
-            if (tailMask < 0.999f) {
-                float3 rawBack = float3(sourceTexture.sample(textureSampler, srcUV).rgb);
-                body = mix(rawBack, clamp(body, 0.0, 1.0), tailMask);
-            }
             return half4(half3(clamp(body, 0.0, 1.0)), 1.0h);
         }
 
         float2 grad = shapeGradient(pixelPos, center, halfSize, params.cornerRadius);
         float2 nrm = (dot(grad, grad) > 1e-6) ? normalize(grad) : float2(0.0, 1.0);
-        float3 back = (rimD > -1.0 || tailMask < 0.999f)
+        float3 back = (rimD > -1.0)
             ? float3(sourceTexture.sample(textureSampler, srcUV).rgb)
             : float3(0.0);
-        half4 rimOut = glassRimComposite(body, half4(0.0h), params, rimD, nrm, pixelPos, center, halfSize,
-                                         back, back, mergeShapes, 0, 1.0, true, ng);
-        if (tailMask < 0.999f) {
-            float3 blended = mix(back, float3(rimOut.rgb), tailMask);
-            return half4(half3(clamp(blended, 0.0, 1.0)), 1.0h);
-        }
-        return rimOut;
+        return glassRimComposite(body, half4(0.0h), params, rimD, nrm, pixelPos, center, halfSize,
+                                 back, back, mergeShapes, 0, 1.0, true, ng);
     }
 
     bool gfClipped = params.lens26.x <= 0.5 && params.lens26Blue1.z > 0.5;

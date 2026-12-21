@@ -1382,27 +1382,7 @@ static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress) {
     }
 }
 static BOOL I27LDNotifIsSubdued(UIView *view) {
-    if (!view || !view.window) return NO;
-    if (I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view)) return NO;
-    UIView *node = view;
-    for (unsigned depth = 0; depth < 10 && node != nil; ++depth) {
-        NSNumber *recordedScale = objc_getAssociatedObject(node, &I27LDStackScaleKey);
-        if (recordedScale && [recordedScale doubleValue] < 0.992) return YES;
-        if (I27LDNotifReadBool(node, "isHiddenBelowStack")) return YES;
-        CGAffineTransform t = node.transform;
-        CGFloat sx = hypot(t.a, t.b);
-        CGFloat sy = hypot(t.c, t.d);
-        if (MIN(sx, sy) < 0.992) return YES;
-        UIView *parent = node.superview;
-        if (!parent) break;
-        if (I27LDNotifIsClass(parent, "NCNotificationListView")) {
-            if (I27LDNotifReadBool(parent, "isGrouped")) {
-                if (I27LDNotifReadBool(node, "isHiddenBelowStack") || node.alpha < 0.05) return YES;
-            }
-        }
-        node = parent;
-    }
-    return NO;
+    return I27LDNotifIsGroupedRearCard(view);
 }
 static BOOL I27LDNotifIsGroupedRearCard(UIView *view) {
     if (!view || !view.window) return NO;

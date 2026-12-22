@@ -1,6 +1,7 @@
 #import "GFBackboardRender.h"
 #import "GFTheseusClearRenderer.h"
 extern "C" void GFTheseusSetActiveSlot(uint32_t slot, bool subdued);
+extern "C" void GFTheseusSetActiveStyle(uint64_t packedStyle);
 #import "../src/LNNotificationIPC.h"
 #import <os/lock.h>
 #import <dispatch/dispatch.h>
@@ -18,6 +19,10 @@ static std::atomic<bool> gGeometrySubscribed[LN_MAX_SLOTS]{};
 static std::atomic<uint64_t> gPackedGeometry[LN_MAX_SLOTS]{};
 static int gStateTokens[LN_MAX_SLOTS] = {};
 static uint64_t gGeometryGeneration[LN_MAX_SLOTS]{};
+static os_unfair_lock gStyleNotifyLock = OS_UNFAIR_LOCK_INIT;
+static std::atomic<bool> gStyleSubscribed{false};
+static std::atomic<uint64_t> gPackedStyle{0};
+static int gStyleToken = -1;
 static std::atomic<ptrdiff_t> gSurfaceBoundsOffset{-1};
 static os_unfair_lock gBoundsProbeLock = OS_UNFAIR_LOCK_INIT;
 static uint32_t gSurfaceCandidateMask = 0u;
@@ -231,6 +236,37 @@ static GFFolderGeometryState ReadFolderGeometry(uint32_t slot) {
     const uint64_t rawPacked = gPackedGeometry[slot].load(std::memory_order_acquire);
     return GFFolderUnpackGeometryState(rawPacked & ~(1ULL << 55));
 }
+
+static uint64_t ReadStyleStatePacked(void) {
+    if (__builtin_expect(!gStyleSubscribed.load(std::memory_order_acquire), 0)) {
+        static dispatch_queue_t styleQueue = dispatch_queue_create("com.ning.liquidnotification.style", DISPATCH_QUEUE_SERIAL);
+        os_unfair_lock_lock(&gStyleNotifyLock);
+        if (!gStyleSubscribed.load(std::memory_order_relaxed)) {
+            int registered = -1;
+            if (notify_register_dispatch(LN_STYLE_STATE_NOTIFY, &registered, styleQueue, ^(int token) {
+                os_unfair_lock_lock(&gStyleNotifyLock);
+                if (gStyleToken == token) {
+                    uint64_t packed = 0;
+                    if (notify_get_state(token, &packed) == NOTIFY_STATUS_OK) {
+                        gPackedStyle.store(packed, std::memory_order_release);
+                    }
+                }
+                os_unfair_lock_unlock(&gStyleNotifyLock);
+            }) == NOTIFY_STATUS_OK) {
+                uint64_t packed = 0;
+                if (notify_get_state(registered, &packed) == NOTIFY_STATUS_OK) {
+                    gStyleToken = registered;
+                    gPackedStyle.store(packed, std::memory_order_relaxed);
+                    gStyleSubscribed.store(true, std::memory_order_release);
+                } else {
+                    notify_cancel(registered);
+                }
+            }
+        }
+        os_unfair_lock_unlock(&gStyleNotifyLock);
+    }
+    return gPackedStyle.load(std::memory_order_acquire);
+}
 static void RunStockPass(const RenderCall &a) {
     if (a.legacy && gBindings.previousRender14) {
         gBindings.previousRender14(a.self, a.filter, a.opaque2, a.context, a.opacity,
@@ -322,6 +358,7 @@ static void ExecuteRender(const RenderCall &a, GFBackboardRoute route) {
     const bool slotSubdued = (route.slot < LN_MAX_SLOTS) &&
         (((gPackedGeometry[route.slot].load(std::memory_order_acquire) >> 55) & 1ULL) != 0ULL);
     GFTheseusSetActiveSlot(route.slot, slotSubdued);
+    GFTheseusSetActiveStyle(ReadStyleStatePacked());
     if (!GFTheseusRenderToDestinationWithRects(device, nil, command, source, destination,
                                                &srcRect, &dstRect, &geometry, geometry.isDark,
                                                boundsOffset >= 0, dstWorldX, dstWorldY, &resolved)) {

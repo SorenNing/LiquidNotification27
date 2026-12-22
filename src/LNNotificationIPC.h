@@ -15,6 +15,8 @@
 #define LN_MAX_SLOTS                 192U
 #define LN_QUICK_ACTION_SLOT_BASE    160U
 #define LN_STATE_SLOT_PREFIX         "com.ning.liquidnotification.geometry.v1."
+#define LN_STYLE_STATE_NOTIFY        "com.ning.liquidnotification.style.v1"
+#define LN_STYLE_MAGIC               0xA7U
 
 #define LN_GUARD_PATH                "/var/mobile/Library/Accessibility/ln-backboardd-guard.bin"
 #define LN_IDENTITY_PROBE_PATH       "/var/mobile/Library/Accessibility/ln-gaussian-identity-state.bin"
@@ -93,6 +95,47 @@ static inline GFFolderGeometryState GFFolderUnpackGeometryState(uint64_t packed)
     out.screenScale = s;
     out.isDark = ((packed >> 48) & 1ULL) != 0ULL;
     out.continuousCapsule = ((packed >> 49) & 1ULL) != 0ULL;
+    out.valid = true;
+    return out;
+}
+
+typedef struct LNStyleState {
+    uint8_t jellyPct;
+    uint8_t milkyPct;
+    uint8_t blurPct;
+    uint8_t rimDarkPct;
+    bool milkyEnabled;
+    bool valid;
+} LNStyleState;
+
+static inline LNStyleState LNDefaultStyleState(void) {
+    LNStyleState s = { 60U, 45U, 30U, 60U, false, true };
+    return s;
+}
+
+static inline uint8_t LNClampPct(int v) {
+    if (v < 0) return 0U;
+    if (v > 100) return 100U;
+    return (uint8_t)v;
+}
+
+static inline uint64_t LNPackStyleState(int jellyPct, int milkyPct, int blurPct, int rimDarkPct, bool milkyEnabled) {
+    return ((uint64_t)LNClampPct(jellyPct))
+         | ((uint64_t)LNClampPct(milkyPct) << 8)
+         | ((uint64_t)LNClampPct(blurPct) << 16)
+         | ((uint64_t)LNClampPct(rimDarkPct) << 24)
+         | ((milkyEnabled ? 1ULL : 0ULL) << 32)
+         | ((uint64_t)LN_STYLE_MAGIC << 56);
+}
+
+static inline LNStyleState LNUnpackStyleState(uint64_t packed) {
+    if (((packed >> 56) & 0xFFU) != LN_STYLE_MAGIC) return LNDefaultStyleState();
+    LNStyleState out;
+    out.jellyPct = LNClampPct((int)(packed & 0xFFU));
+    out.milkyPct = LNClampPct((int)((packed >> 8) & 0xFFU));
+    out.blurPct = LNClampPct((int)((packed >> 16) & 0xFFU));
+    out.rimDarkPct = LNClampPct((int)((packed >> 24) & 0xFFU));
+    out.milkyEnabled = ((packed >> 32) & 1ULL) != 0ULL;
     out.valid = true;
     return out;
 }

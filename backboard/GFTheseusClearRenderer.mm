@@ -1,4 +1,5 @@
 #import "GFTheseusClearRenderer.h"
+#import "../src/LNNotificationIPC.h"
 #include "GFExactCache.h"
 #import <TargetConditionals.h>
 #import <os/lock.h>
@@ -55,6 +56,7 @@ static constexpr MTLPixelFormat kQBlurFormat = MTLPixelFormatRGBA16Float;
 static thread_local GFExactCache<GFRenderUniformKey, RenderUniformSet, 16> gUniformCache;
 static thread_local uint32_t gActiveRenderSlot = 0;
 static thread_local bool gActiveRenderSubdued = false;
+static thread_local uint64_t gActiveRenderStyle = 0;
 static PipelineSet gLastPipelines{};
 static id<MTLLibrary> gPipelineLibrary = nil;
 static MTLPixelFormat gLastDestFormat = MTLPixelFormatInvalid;
@@ -485,6 +487,10 @@ extern "C" void GFTheseusSetActiveSlot(uint32_t slot, bool subdued) {
     gActiveRenderSubdued = subdued;
 }
 
+extern "C" void GFTheseusSetActiveStyle(uint64_t packedStyle) {
+    gActiveRenderStyle = packedStyle;
+}
+
 BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
                                            id<MTLLibrary> explicitLibrary,
                                            id<MTLCommandBuffer> commandBuffer,
@@ -567,95 +573,110 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
     if (mapping.fullWidthPx != vpW || mapping.fullHeightPx != vpH) {
         uniforms.glass.lens26Blue1 = simd_make_float4(mapping.clipOffsetX, mapping.clipOffsetY, vpW, vpH);
     }
+    const LNStyleState st = LNUnpackStyleState(gActiveRenderStyle);
+    const float jelly = (float)st.jellyPct * 0.01f;
+    const float milky = (float)st.milkyPct * 0.01f;
+    const float blurNorm = (float)st.blurPct * 0.01f;
+    const float rimNorm = (float)st.rimDarkPct * 0.01f;
+    const float jellyLinePt = 0.85f + 0.70f * jelly;
+    const float refractBoost = 1.0f + 0.35f * jelly;
+    const float satBoost = 1.06f + 0.14f * jelly;
+    const float hiBoost = 1.0f + 0.16f * jelly;
+    const float sideRimDark = -(0.05f + 0.40f * rimNorm);
+    const float notifBlurBase = (st.blurPct == 0U) ? 0.0f : (0.08f + 0.72f * blurNorm);
+
     float blurStepScale = 0.72f;
     if (styleMode == 1U) {
-        // 0.1.23: full unbroken glass body on all cards (zero 72% tailMask chopping);
-        // subdued rear stacked cards disable refraction/dispersion/ring-shadow & soften rim so they
-        // never create double-warp or heavy border bleed while staying 100% intact if exposed;
-        // deepen smooth left/right side dark rim (-0.32f) per user feedback.
+        // 0.1.28: optical jelly glass (fuller convex refraction, plump glossy rim, vivid saturation)
+        // + optional milky frost for Lock Screen / Notification Center (off by default, live-adjustable).
         uniforms.glass.chainWarp.z = 0.0f;
         if (gActiveRenderSubdued) {
-            uniforms.glass.glassFace = simd_make_float4(0.02f, 1.01f, 1.03f, 1.0f);
+            const float subLightA = st.milkyEnabled ? (0.06f + 0.28f * milky) : 0.06f;
+            const float subDarkA = st.milkyEnabled ? (0.07f + 0.20f * milky) : 0.07f;
+            uniforms.glass.glassFace = simd_make_float4(0.02f + (st.milkyEnabled ? 0.018f * milky : 0.0f), 1.01f, 1.03f + 0.06f * jelly, 1.0f);
             uniforms.glass.mergeParams.w = 0.0f;
             uniforms.glass.chainInner.x = 0.0f;
             uniforms.glass.glassOuter.x = 0.0f;
             uniforms.glass.chromaticSpread = 0.0f;
-            uniforms.glass.glassHighlight.x *= 0.55f;
-            uniforms.glass.glassHighlight.y *= 0.60f;
-            uniforms.glass.glassHighlight.z *= 0.50f;
+            uniforms.glass.glassHighlight.x *= 0.55f * hiBoost;
+            uniforms.glass.glassHighlight.y *= 0.60f * hiBoost;
+            uniforms.glass.glassHighlight.z *= 0.50f * hiBoost;
             uniforms.glass.glassShadow.x = 0.0f;
             uniforms.glass.glassShadow.y = 0.0f;
-            uniforms.glass.glassRim.w = -0.14f;
+            uniforms.glass.glassRim.w = sideRimDark * 0.45f;
             uniforms.glass.glassFaceFill = isDark
-                ? simd_make_float4(0.11f, 0.14f, 0.18f, 0.07f)
-                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.06f);
-            uniforms.glass.glassScale.z = 0.0f;
-            blurStepScale = 0.25f;
+                ? simd_make_float4(0.11f, 0.14f, 0.18f, subDarkA)
+                : simd_make_float4(0.96f, 0.98f, 1.00f, subLightA);
+            uniforms.glass.glassScale.z = jellyLinePt;
+            blurStepScale = st.milkyEnabled ? fmaxf(notifBlurBase, 0.25f + 0.30f * milky) : notifBlurBase;
         } else {
-            uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
-            uniforms.glass.mergeParams.w *= 0.90f;
-            uniforms.glass.chainInner.x *= 0.92f;
-            uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.52f * pixelsPerPoint);
-            uniforms.glass.glassOuter.x *= 0.80f;
-            uniforms.glass.chromaticSpread = 0.55f;
-            uniforms.glass.glassHighlight.x *= 0.98f;
-            uniforms.glass.glassHighlight.y *= 1.00f;
-            uniforms.glass.glassHighlight.z *= 0.85f;
-            uniforms.glass.glassShadow.x = 0.048f;
+            const float lightAlpha = st.milkyEnabled ? (0.10f + 0.56f * milky) : 0.10f;
+            const float darkAlpha = st.milkyEnabled ? (0.11f + 0.40f * milky) : 0.11f;
+            const float faceLift = 0.045f + (st.milkyEnabled ? (isDark ? 0.015f : 0.030f) * milky : 0.0f);
+            uniforms.glass.glassFace = simd_make_float4(faceLift, 1.03f + 0.015f * jelly, satBoost, 1.0f);
+            uniforms.glass.mergeParams.w *= 0.90f * refractBoost;
+            uniforms.glass.chainInner.x *= 0.92f * refractBoost;
+            uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * (0.52f + 0.10f * jelly) * pixelsPerPoint);
+            uniforms.glass.glassOuter.x *= 0.80f * refractBoost;
+            uniforms.glass.chromaticSpread = 0.45f + 0.40f * jelly;
+            uniforms.glass.glassHighlight.x *= 0.98f * hiBoost;
+            uniforms.glass.glassHighlight.y *= 1.00f * hiBoost;
+            uniforms.glass.glassHighlight.z *= 0.85f * hiBoost;
+            uniforms.glass.glassShadow.x = 0.045f + 0.012f * jelly;
             uniforms.glass.glassShadow.y = 0.0f;
-            uniforms.glass.glassRim.w = -0.32f;
+            uniforms.glass.glassRim.w = sideRimDark;
             uniforms.glass.glassFaceFill = isDark
-                ? simd_make_float4(0.12f, 0.15f, 0.19f, 0.11f)
-                : simd_make_float4(0.96f, 0.98f, 1.00f, 0.10f);
-            uniforms.glass.glassScale.z = 0.0f;
-            blurStepScale = 0.25f;
+                ? simd_make_float4(0.12f, 0.15f, 0.19f, darkAlpha)
+                : simd_make_float4(0.96f, 0.98f, 1.00f, lightAlpha);
+            uniforms.glass.glassScale.z = jellyLinePt;
+            blurStepScale = st.milkyEnabled ? fmaxf(notifBlurBase, 0.28f + 0.37f * milky) : notifBlurBase;
         }
     } else if (styleMode == 3U) {
         // Top Notification Banner (SBBannerWindow / NCDimmableView):
-        // creamy half-res 2-pass Gaussian frost + brighter white veil (0.52/0.38) +
-        // richer edge refraction (0.78x) + deepened smooth side dark rim (-0.30f).
+        // preserves full creamy half-res 2-pass Gaussian frost + bright white veil (0.52/0.38) untouched,
+        // enriched with optical jelly edge refraction & plump rim highlight.
         uniforms.glass.chainWarp.z = 0.0f;
         uniforms.glass.glassFace = isDark
-            ? simd_make_float4(0.035f, 1.02f, 1.05f, 1.0f)
-            : simd_make_float4(0.065f, 1.035f, 1.05f, 1.0f);
-        uniforms.glass.mergeParams.w *= 0.78f;
-        uniforms.glass.chainInner.x *= 0.78f;
-        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.48f * pixelsPerPoint);
-        uniforms.glass.glassOuter.x *= 0.72f;
-        uniforms.glass.chromaticSpread = 0.45f;
-        uniforms.glass.glassHighlight.x *= 0.98f;
-        uniforms.glass.glassHighlight.y *= 1.00f;
-        uniforms.glass.glassHighlight.z *= 0.85f;
+            ? simd_make_float4(0.035f, 1.02f, 1.05f + 0.10f * jelly, 1.0f)
+            : simd_make_float4(0.065f, 1.035f, 1.05f + 0.10f * jelly, 1.0f);
+        uniforms.glass.mergeParams.w *= 0.78f * refractBoost;
+        uniforms.glass.chainInner.x *= 0.78f * refractBoost;
+        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * (0.48f + 0.08f * jelly) * pixelsPerPoint);
+        uniforms.glass.glassOuter.x *= 0.72f * refractBoost;
+        uniforms.glass.chromaticSpread = 0.45f + 0.30f * jelly;
+        uniforms.glass.glassHighlight.x *= 0.98f * hiBoost;
+        uniforms.glass.glassHighlight.y *= 1.00f * hiBoost;
+        uniforms.glass.glassHighlight.z *= 0.85f * hiBoost;
         uniforms.glass.glassShadow.x = 0.042f;
         uniforms.glass.glassShadow.y = 0.0f;
-        uniforms.glass.glassRim.w = -0.30f;
+        uniforms.glass.glassRim.w = sideRimDark * 0.94f;
         uniforms.glass.glassFaceFill = isDark
             ? simd_make_float4(0.15f, 0.17f, 0.21f, 0.38f)
             : simd_make_float4(0.97f, 0.98f, 1.00f, 0.52f);
-        uniforms.glass.glassScale.z = 0.0f;
+        uniforms.glass.glassScale.z = jellyLinePt;
         blurStepScale = 0.65f;
     } else if (styleMode == 2U) {
-        // Lock Screen Quick Action orbs (Flashlight / Camera): full-orb smooth lens refraction + crisp highlight & side rim.
+        // Lock Screen Quick Action orbs (Flashlight / Camera): optical jelly orb + crisp highlight & side rim.
         uniforms.glass.chainWarp.z = 0.0f;
-        uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f, 1.06f, 1.0f);
-        uniforms.glass.mergeParams.w *= 0.85f;
-        uniforms.glass.chainInner.x *= 0.88f;
-        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * 0.52f * pixelsPerPoint);
-        uniforms.glass.glassOuter.x *= 0.78f;
-        uniforms.glass.chromaticSpread = 0.55f;
-        uniforms.glass.glassHighlight.x *= 1.00f;
-        uniforms.glass.glassHighlight.y *= 1.02f;
-        uniforms.glass.glassHighlight.z *= 0.88f;
-        uniforms.glass.glassShadow.x = 0.045f;
+        uniforms.glass.glassFace = simd_make_float4(0.045f, 1.03f + 0.015f * jelly, satBoost, 1.0f);
+        uniforms.glass.mergeParams.w *= 0.85f * refractBoost;
+        uniforms.glass.chainInner.x *= 0.88f * refractBoost;
+        uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * (0.52f + 0.10f * jelly) * pixelsPerPoint);
+        uniforms.glass.glassOuter.x *= 0.78f * refractBoost;
+        uniforms.glass.chromaticSpread = 0.50f + 0.35f * jelly;
+        uniforms.glass.glassHighlight.x *= 1.00f * hiBoost;
+        uniforms.glass.glassHighlight.y *= 1.02f * hiBoost;
+        uniforms.glass.glassHighlight.z *= 0.88f * hiBoost;
+        uniforms.glass.glassShadow.x = 0.045f + 0.010f * jelly;
         uniforms.glass.glassShadow.y = 0.0f;
-        uniforms.glass.glassRim.w = -0.26f;
+        uniforms.glass.glassRim.w = sideRimDark * 0.82f;
         uniforms.glass.glassFaceFill = isDark
             ? simd_make_float4(0.14f, 0.17f, 0.21f, 0.12f)
             : simd_make_float4(0.95f, 0.97f, 1.00f, 0.10f);
-        uniforms.glass.glassScale.z = 0.0f;
-        blurStepScale = 0.24f;
+        uniforms.glass.glassScale.z = jellyLinePt;
+        blurStepScale = notifBlurBase;
     } else {
-        uniforms.glass.glassScale.z = 0.0f;
+        uniforms.glass.glassScale.z = jellyLinePt;
     }
 
     PipelineSet pipes{};

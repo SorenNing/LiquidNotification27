@@ -913,7 +913,7 @@ static half4 glassRimComposite(float3 body, half4 tintColor, constant GlassParam
     }
     if (!fastInterior && s > -fw && s < glowHeight + fw) {
         float up = -n.y;
-        float lineHeight = GLASS_LINE_HEIGHT_PT * px;
+        float lineHeight = (params.glassScale.z > 0.1f ? params.glassScale.z : GLASS_LINE_HEIGHT_PT) * px;
         float light = generation26
             ? (glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, dot(n, float2(-M_SQRT1_2_F, -M_SQRT1_2_F)))
                 + glassLight(s, fw, lineHeight, 0.0, 0.0, GLASS_LINE_CURVATURE_26, -dot(n, float2(-M_SQRT1_2_F, -M_SQRT1_2_F))))

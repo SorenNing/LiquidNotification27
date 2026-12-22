@@ -34,6 +34,8 @@ static void GFTickAll(void);
 static uint64_t GFReadyState(void);
 static void I27LDFolderQueueRefresh(BOOL reload);
 static BOOL I27LDNotifEnabled(void);
+static BOOL I27LDNotifForceWhiteText(void);
+static void LNReloadPrefs(BOOL forceRepublish);
 static BOOL I27LDNotifIsClass(UIView *view, const char *name);
 static UIView *I27LDNotifAncestor(UIView *view, const char *name);
 static UIView *I27LDNotifReadView(UIView *view, const char *name);
@@ -1056,7 +1058,7 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
             I27LDNotifApplyCircularCurve(material.layer, YES);
             I27LDNotifApplyCircularCurve(view.layer, YES);
             I27LDNotifReconcileDimming(view, YES);
-            I27LDNotifSyncLegibility(view, YES);
+            I27LDNotifSyncLegibility(view, I27LDNotifForceWhiteText());
         }
         
                 binding.lastLayerSize = size;
@@ -1096,8 +1098,51 @@ static BOOL I27LDNotifReadBool(id obj, const char *selName) {
     if (![obj respondsToSelector:sel]) return NO;
     return ((BOOL(*)(id, SEL))objc_msgSend)(obj, sel);
 }
+static BOOL gLNPrefsLoaded = NO;
+static BOOL gLNEnabled = YES;
+static BOOL gLNForceWhiteText = YES;
+static int gLNStyleNotifyToken = -1;
+static uint64_t gLNLastPublishedStyle = 0ULL;
+
+static int LNReadIntPref(NSUserDefaults *defaults, NSString *key, int fallback) {
+    id obj = [defaults objectForKey:key];
+    if (!obj || ![obj respondsToSelector:@selector(intValue)]) return fallback;
+    return [obj intValue];
+}
+static BOOL LNReadBoolPref(NSUserDefaults *defaults, NSString *key, BOOL fallback) {
+    id obj = [defaults objectForKey:key];
+    if (!obj || ![obj respondsToSelector:@selector(boolValue)]) return fallback;
+    return [obj boolValue];
+}
+static void LNReloadPrefs(BOOL forceRepublish) {
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:@LN_PREFS_DOMAIN];
+    [defaults synchronize];
+    gLNEnabled = LNReadBoolPref(defaults, @"Enabled", YES);
+    gLNForceWhiteText = LNReadBoolPref(defaults, @"ForceWhiteText", YES);
+    BOOL milkyOn = LNReadBoolPref(defaults, @"MilkyEnabled", NO);
+    int jellyPct = LNReadIntPref(defaults, @"JellyStrength", 60);
+    int milkyPct = LNReadIntPref(defaults, @"MilkyOpacity", 45);
+    int blurPct = LNReadIntPref(defaults, @"BlurStrength", 30);
+    int rimPct = LNReadIntPref(defaults, @"RimDarkness", 60);
+    gLNPrefsLoaded = YES;
+    uint64_t packed = LNPackStyleState(jellyPct, milkyPct, blurPct, rimPct, milkyOn ? true : false);
+    if (gLNStyleNotifyToken < 0) {
+        notify_register_check(LN_STYLE_STATE_NOTIFY, &gLNStyleNotifyToken);
+    }
+    if (gLNStyleNotifyToken >= 0 && (forceRepublish || packed != gLNLastPublishedStyle)) {
+        if (notify_set_state(gLNStyleNotifyToken, packed) == NOTIFY_STATUS_OK) {
+            gLNLastPublishedStyle = packed;
+            notify_post(LN_STYLE_STATE_NOTIFY);
+        }
+    }
+}
 static BOOL I27LDNotifEnabled(void) {
-    return YES;
+    if (!gLNPrefsLoaded) LNReloadPrefs(NO);
+    return gLNEnabled;
+}
+static BOOL I27LDNotifForceWhiteText(void) {
+    if (!gLNPrefsLoaded) LNReloadPrefs(NO);
+    return gLNForceWhiteText;
 }
 static BOOL I27LDNotifIsClass(UIView *view, const char *name) {
     if (!view || !name) return NO;
@@ -1965,11 +2010,17 @@ static void I27LDFolderScanWindows(void) {
     }
 }
 static void I27LDFolderQueueRefresh(BOOL reload) {
-    (void)reload;
     static std::atomic<unsigned> requests{0};
+    if (reload) LNReloadPrefs(YES);
     if (requests.fetch_or(1u, std::memory_order_acq_rel)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         requests.exchange(0, std::memory_order_acq_rel);
+        if (reload) {
+            for (UIView *v in GFSeen().allObjects) {
+                GFFolderBinding *b = objc_getAssociatedObject(v, &GFBindingKey);
+                if (b) b.needsConfigSync = YES;
+            }
+        }
         GFTickAll();
         if (I27LDNotifEnabled()) I27LDFolderScanWindows();
     });
@@ -2009,6 +2060,7 @@ __attribute__((constructor)) static void LNNotificationInit(void) {
             [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
                 I27LDFolderQueueRefresh(NO);
             }];
+            LNReloadPrefs(YES);
             if (I27LDNotifEnabled()) I27LDFolderScanWindows();
         });
     });

@@ -101,17 +101,23 @@ def verify(deb, scheme):
     require(control.get('Architecture') == ('iphoneos-arm64' if scheme == 'rootless' else 'iphoneos-arm64e'), 'Wrong architecture')
     require(control.get('Name') == 'Notification 27' and control.get('Package') == 'com.ning.liquidnotification', 'Wrong package identity')
     require(control.get('Author') == 'Ning' and control.get('Maintainer') == 'Ning', 'Wrong authorship')
-    require(control.get('Version') == '0.1.27', 'Wrong version')
+    require(control.get('Version') == '0.1.28', 'Wrong version')
     require(control.get('Conflicts') == 'com.ning.notificationplatterglass', 'Missing conflict guard')
-    depends = 'mobilesubstrate, firmware (>= 17.0)' + (', roothide (>= 0.0.1)' if scheme == 'roothide' else '')
+    depends = 'mobilesubstrate, firmware (>= 17.0), preferenceloader' + (', roothide (>= 0.0.1)' if scheme == 'roothide' else '')
     require(control.get('Depends') == depends and int(control.get('Installed-Size', '0')) > 0, 'Wrong dependencies or size')
     prefix = 'var/jb/' if scheme == 'rootless' else ''
     sb_base = prefix + 'Library/MobileSubstrate/DynamicLibraries/LiquidNotification'
     bb_base = prefix + 'Library/MobileSubstrate/DynamicLibraries/LiquidNotificationBackboard'
+    prefs_dir = prefix + 'Library/PreferenceBundles/LiquidNotificationPrefs.bundle/'
+    prefs_exec = prefs_dir + 'LiquidNotificationPrefs'
+    prefs_entry = prefix + 'Library/PreferenceLoader/Preferences/LiquidNotification.plist'
     docs = prefix + 'usr/share/doc/com.ning.liquidnotification/'
     sb_path = sb_base + '.dylib'
     bb_path = bb_base + '.dylib'
-    expected = {sb_path, sb_base + '.plist', bb_path, bb_base + '.plist'}
+    expected = {
+        sb_path, sb_base + '.plist', bb_path, bb_base + '.plist',
+        prefs_exec, prefs_dir + 'Info.plist', prefs_dir + 'Root.plist', prefs_entry,
+    }
     if scheme == 'roothide':
         expected.add(docs + 'RootHide-LICENSE')
     require(set(files) == expected, 'Unexpected package payload')
@@ -146,8 +152,8 @@ def verify(deb, scheme):
 
     require(platform.system() == 'Darwin', 'Strict codesign verification requires macOS')
     bins = []
-    for path, binary in ((sb_path, sb_bin), (bb_path, bb_bin)):
-        info = macho(binary, scheme)
+    for path, binary, ftype in ((sb_path, sb_bin, 6), (bb_path, bb_bin, 6), (prefs_exec, files[prefs_exec], 8)):
+        info = macho(binary, scheme, expected_filetype=ftype)
         with tempfile.TemporaryDirectory(prefix='ln-verify-') as temp:
             target = Path(temp) / Path(path).name
             target.write_bytes(binary)

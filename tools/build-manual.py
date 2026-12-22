@@ -99,13 +99,32 @@ def main():
     run(['codesign', '--verify', '--strict', bb_dest])
     shutil.copyfile(P / 'backboard/Filter.plist', dylibs / 'LiquidNotificationBackboard.plist')
 
+    # 3.5. Build PreferenceBundle (LiquidNotificationPrefs.bundle)
+    prefs = P / 'Prefs'
+    bundle = stage / prefix / 'Library/PreferenceBundles/LiquidNotificationPrefs.bundle'
+    loader = stage / prefix / 'Library/PreferenceLoader/Preferences'
+    bundle.mkdir(parents=True)
+    loader.mkdir(parents=True)
+    prefs_exec = bundle / 'LiquidNotificationPrefs'
+    prefs_link = ['-L' + str(P / 'packaging/stubs'), '-Wl,-needed-lroothide'] if args.scheme == 'roothide' else []
+    run(tool('clang') + target + [
+        '-O2', '-fblocks', '-fobjc-arc', '-std=c99', '-Wall', '-Wextra', '-Werror', '-bundle',
+        '-F' + str(prefs / 'Stubs'), '-framework', 'Preferences', '-framework', 'UIKit',
+        '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
+        prefs / 'LNPrefsController.m', '-o', prefs_exec,
+    ] + prefs_link)
+    run(['codesign', '--force', '--sign', '-', '--timestamp=none', prefs_exec])
+    run(['codesign', '--verify', '--strict', prefs_exec])
+    for resource in ('Info.plist', 'Root.plist'):
+        shutil.copyfile(prefs / 'Resources' / resource, bundle / resource)
+    shutil.copyfile(prefs / 'entry.plist', loader / 'LiquidNotification.plist')
+
     # 4. Package .deb
     metadata = stage / 'DEBIAN'
     metadata.mkdir()
     control = (P / 'control').read_text().replace('Architecture: iphoneos-arm64\n', 'Architecture: ' + architecture + '\n')
     if args.scheme == 'roothide':
-        control = control.replace('Depends: mobilesubstrate, firmware (>= 17.0)',
-                                  'Depends: mobilesubstrate, firmware (>= 17.0), roothide (>= 0.0.1)')
+        control = control.replace(', preferenceloader\n', ', preferenceloader, roothide (>= 0.0.1)\n')
         docs = stage / prefix / 'usr/share/doc/com.ning.liquidnotification'
         docs.mkdir(parents=True)
         shutil.copyfile(P / 'packaging/include/roothide/LICENSE', docs / 'RootHide-LICENSE')

@@ -1,4 +1,4 @@
-# Notification 27 0.1.26
+# Notification 27 0.1.27
 
 An independent SpringBoard + `backboardd` Metal Clear Liquid Glass tweak for iOS 17+, migrated from the `iOS27features` 1.0.9 (`94d3db7`) notification pipeline.
 

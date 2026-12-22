@@ -17,7 +17,7 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
 static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDOrigCornerCurveKey, I27LDOcclusionMaskKey, I27LDOcclusionGeomKey;
-static char I27LDLegibilityOrigStyleKey, I27LDTextShadowOrigColorKey, I27LDTextShadowOrigOffsetKey;
+static char I27LDLegibilityOrigStyleKey, I27LDTextShadowOrigColorKey, I27LDTextShadowOrigOffsetKey, I27LDCollapsingContentHiddenKey;
 static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
@@ -54,6 +54,8 @@ static void I27LDNotifSuppressDimNode(UIView *dimView, BOOL suppress);
 static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress);
 static BOOL I27LDNotifIsSubdued(UIView *view);
 static BOOL I27LDNotifIsGroupedRearCard(UIView *view);
+static BOOL I27LDNotifIsCollapsingRearCard(UIView *view);
+static void I27LDNotifSyncCollapsingContent(UIView *view, BOOL hide);
 static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply);
 static UIView *I27LDNotifFindPlatterInSubtree(UIView *root, unsigned depth);
 static CGFloat I27LDNotifNodeScale(UIView *node);
@@ -846,6 +848,7 @@ static void GFRestore(GFFolderBinding *binding) {
     }
     if (owner) {
         I27LDNotifApplyCircularCurve(owner.layer, NO);
+        I27LDNotifSyncCollapsingContent(owner, NO);
         I27LDNotifSyncLegibility(owner, NO);
     }
     if (owner && objc_getAssociatedObject(owner,&GFBindingKey)==binding)
@@ -919,6 +922,7 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     if (!layer) layer = GFNativeBackdrop(material);
     const BOOL notifSubdued = (isNotif && !isQuick) ? I27LDNotifIsSubdued(view) : NO;
     if (isNotif && !isQuick) {
+        I27LDNotifSyncCollapsingContent(view, notifSubdued && I27LDNotifIsCollapsingRearCard(view));
         I27LDNotifSyncOcclusionMask(view, material, notifSubdued);
     }
     if (!layer || CGRectIsEmpty(layer.bounds)) {
@@ -1415,6 +1419,47 @@ static BOOL I27LDNotifIsGroupedRearCard(UIView *view) {
         node = parent;
     }
     return NO;
+}
+static BOOL I27LDNotifIsCollapsingRearCard(UIView *view) {
+    if (!view || !view.window) return NO;
+    if (I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view) || I27LDIsNotifBannerView(view)) return NO;
+    UIView *node = view;
+    for (unsigned depth = 0; depth < 10 && node != nil; ++depth) {
+        UIView *parent = node.superview;
+        if (!parent) break;
+        if (I27LDNotifIsClass(parent, "NCNotificationListView")) {
+            return I27LDNotifReadBool(parent, "isGrouped") &&
+                   I27LDNotifReadBool(parent, "isPerformingGroupingAnimation");
+        }
+        node = parent;
+    }
+    return NO;
+}
+static void I27LDNotifSyncCollapsingContent(UIView *view, BOOL hide) {
+    if (!view || I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view)) return;
+    if (!hide && !objc_getAssociatedObject(view, &I27LDCollapsingContentHiddenKey)) return;
+    UIView *content = I27LDNotifReadView(view, "customContentView");
+    if (!content) {
+        if (!hide) objc_setAssociatedObject(view, &I27LDCollapsingContentHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (hide) {
+        objc_setAssociatedObject(view, &I27LDCollapsingContentHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (content.layer.opacity > 0.001f) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            content.layer.opacity = 0.0f;
+            [CATransaction commit];
+        }
+    } else {
+        objc_setAssociatedObject(view, &I27LDCollapsingContentHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (content.layer.opacity < 0.999f) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            content.layer.opacity = 1.0f;
+            [CATransaction commit];
+        }
+    }
 }
 static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply) {
     if (!layer) return;

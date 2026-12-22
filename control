@@ -1,6 +1,6 @@
 Package: com.ning.liquidnotification
 Name: Notification 27
-Version: 0.1.26
+Version: 0.1.27
 Architecture: iphoneos-arm64
 Description: iOS 27.2.1 Clear Liquid Glass for notifications, banners, Lock Screen media player, summary platters, action controls, and Lock Screen quick actions via Metal backboardd pipeline.
 Depends: mobilesubstrate, firmware (>= 17.0)

@@ -15,7 +15,7 @@ assert plistlib.loads((p / 'src/Filter.plist').read_bytes()) == {'Filter': {'Bun
 assert plistlib.loads((p / 'backboard/Filter.plist').read_bytes()) == {'Filter': {'Bundles': ['com.apple.backboardd']}}
 
 control = dict(line.split(': ', 1) for line in (p / 'control').read_text().splitlines() if line)
-assert control['Version'] == json.loads((p / 'packaging/config.json').read_text())['version'] == '0.1.26'
+assert control['Version'] == json.loads((p / 'packaging/config.json').read_text())['version'] == '0.1.27'
 assert control['Author'] == 'Ning' and control['Maintainer'] == 'Ning'
 assert control['Depends'] == 'mobilesubstrate, firmware (>= 17.0)'
 
@@ -50,8 +50,9 @@ assert 'GLASS_LINE_HEIGHT_PT = 0.85;' in metal and 'sideBand' in metal and 'tail
 assert 'I27LDIsNotifBannerView' in sb and 'NCNotificationViewControllerView' in sb and 'NCNotificationListCellActionButton' in sb
 assert 'CSQuickActionsView' in sb and '_buttonDiameter' in sb and 'I27LDQuickActionsDiameter' in sb
 assert 'I27LDNotifApplyCircularCurve' in sb and 'I27LDNotifIsGroupedRearCard' in sb and 'I27LDNotifSyncGroupedContent' not in sb
+assert 'I27LDNotifIsCollapsingRearCard' in sb and 'I27LDNotifSyncCollapsingContent' in sb and 'isPerformingGroupingAnimation' in sb
 assert 'I27LDNotifSyncOcclusionMask' in sb and 'kCAFillRuleEvenOdd' in sb and 'I27LDOcclusionMaskKey' in sb and 'I27LDOcclusionGeomKey' in sb
 assert 'I27LDNotifSyncLegibility' in sb and 'I27LDNotifApplyTextShadow' in sb and 'UIUserInterfaceStyleDark' in sb and 'label.shadowOffset' in sb
 assert 'glassQuarterDown4x4' in metal and 'glassQuarterBlurH' in metal and 'glassQuarterBlurV' in metal
 assert 'LN_MAX_SLOTS' in bb_reg and 'LN_GUARD_PATH' in bb_reg
-print('Notification 27 0.1.26 Metal pipeline contracts OK')
+print('Notification 27 0.1.27 Metal pipeline contracts OK')

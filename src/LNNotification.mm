@@ -16,8 +16,8 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
-static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDGroupedContentHiddenKey, I27LDOrigCornerCurveKey, I27LDOcclusionMaskKey;
-static char I27LDLegibilityOrigStyleKey, I27LDTextShadowOrigKey;
+static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDOrigCornerCurveKey, I27LDOcclusionMaskKey, I27LDOcclusionGeomKey;
+static char I27LDLegibilityOrigStyleKey, I27LDTextShadowOrigColorKey, I27LDTextShadowOrigOffsetKey;
 static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
@@ -54,12 +54,11 @@ static void I27LDNotifSuppressDimNode(UIView *dimView, BOOL suppress);
 static void I27LDNotifReconcileDimming(UIView *platter, BOOL suppress);
 static BOOL I27LDNotifIsSubdued(UIView *view);
 static BOOL I27LDNotifIsGroupedRearCard(UIView *view);
-static void I27LDNotifSyncGroupedContent(UIView *view, BOOL hide);
 static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply);
 static UIView *I27LDNotifFindPlatterInSubtree(UIView *root, unsigned depth);
 static CGFloat I27LDNotifNodeScale(UIView *node);
 static void I27LDNotifClearOcclusionMask(UIView *material);
-static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material);
+static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material, BOOL notifSubdued);
 static UIView *I27LDNotifLegibilityRoot(UIView *view);
 static void I27LDNotifApplyTextShadow(UIView *root, BOOL apply, unsigned depth);
 static void I27LDNotifSyncLegibility(UIView *view, BOOL apply);
@@ -847,7 +846,6 @@ static void GFRestore(GFFolderBinding *binding) {
     }
     if (owner) {
         I27LDNotifApplyCircularCurve(owner.layer, NO);
-        I27LDNotifSyncGroupedContent(owner, NO);
         I27LDNotifSyncLegibility(owner, NO);
     }
     if (owner && objc_getAssociatedObject(owner,&GFBindingKey)==binding)
@@ -921,10 +919,7 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
     if (!layer) layer = GFNativeBackdrop(material);
     const BOOL notifSubdued = (isNotif && !isQuick) ? I27LDNotifIsSubdued(view) : NO;
     if (isNotif && !isQuick) {
-        I27LDNotifReconcileDimming(view, YES);
-        I27LDNotifSyncGroupedContent(view, notifSubdued);
-        I27LDNotifSyncOcclusionMask(view, material);
-        I27LDNotifSyncLegibility(view, YES);
+        I27LDNotifSyncOcclusionMask(view, material, notifSubdued);
     }
     if (!layer || CGRectIsEmpty(layer.bounds)) {
 
@@ -1056,6 +1051,8 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
             I27LDNotifApplyCircularCurve(layer, YES);
             I27LDNotifApplyCircularCurve(material.layer, YES);
             I27LDNotifApplyCircularCurve(view.layer, YES);
+            I27LDNotifReconcileDimming(view, YES);
+            I27LDNotifSyncLegibility(view, YES);
         }
         
                 binding.lastLayerSize = size;
@@ -1419,21 +1416,6 @@ static BOOL I27LDNotifIsGroupedRearCard(UIView *view) {
     }
     return NO;
 }
-static void I27LDNotifSyncGroupedContent(UIView *view, BOOL hide) {
-    if (!view || I27LDIsNotifActionControl(view) || I27LDIsQuickActionView(view)) return;
-    UIView *content = I27LDNotifReadView(view, "customContentView");
-    if (!content) return;
-    BOOL hiddenByUs = [objc_getAssociatedObject(content, &I27LDGroupedContentHiddenKey) boolValue];
-    if (hide) {
-        if (!hiddenByUs) {
-            objc_setAssociatedObject(content, &I27LDGroupedContentHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        if (content.layer.opacity > 0.001f) content.layer.opacity = 0.0f;
-    } else if (hiddenByUs) {
-        objc_setAssociatedObject(content, &I27LDGroupedContentHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        content.layer.opacity = 1.0f;
-    }
-}
 static void I27LDNotifApplyCircularCurve(CALayer *layer, BOOL apply) {
     if (!layer) return;
     if (apply) {
@@ -1472,8 +1454,14 @@ static CGFloat I27LDNotifNodeScale(UIView *node) {
     s = MIN(s, MIN(hypot(t.a, t.b), hypot(t.c, t.d)));
     return s;
 }
+struct I27LDOcclusionGeom {
+    CGRect rear;
+    CGRect front;
+    CGFloat rad;
+};
 static void I27LDNotifClearOcclusionMask(UIView *material) {
     if (!material) return;
+    objc_setAssociatedObject(material, &I27LDOcclusionGeomKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CAShapeLayer *mask = objc_getAssociatedObject(material, &I27LDOcclusionMaskKey);
     if (!mask) return;
     [CATransaction begin];
@@ -1482,8 +1470,8 @@ static void I27LDNotifClearOcclusionMask(UIView *material) {
     [CATransaction commit];
     objc_setAssociatedObject(material, &I27LDOcclusionMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material) {
-    if (!view || !material || !view.window || CGRectIsEmpty(material.bounds)) {
+static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material, BOOL notifSubdued) {
+    if (!notifSubdued || !view || !material || !view.window || CGRectIsEmpty(material.bounds)) {
         I27LDNotifClearOcclusionMask(material);
         return;
     }
@@ -1532,7 +1520,7 @@ static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material) {
         if (!sibMat || CGRectIsEmpty(sibMat.bounds)) continue;
         CGRect fRect = [sibMat convertRect:sibMat.bounds toView:material];
         CGRect inter = CGRectIntersection(fRect, rearBounds);
-        if (CGRectIsNull(inter) || inter.size.width < rearBounds.size.width * 0.5 || inter.size.height < 4.0) continue;
+        if (CGRectIsNull(inter) || inter.size.width < rearBounds.size.width * 0.5 || inter.size.height < rearBounds.size.height * 0.5) continue;
         CGFloat area = inter.size.width * inter.size.height;
         if (area > bestOverlapArea) {
             bestOverlapArea = area;
@@ -1547,16 +1535,34 @@ static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material) {
         I27LDNotifClearOcclusionMask(material);
         return;
     }
+    CAShapeLayer *mask = objc_getAssociatedObject(material, &I27LDOcclusionMaskKey);
+    NSValue *cachedVal = objc_getAssociatedObject(material, &I27LDOcclusionGeomKey);
+    if (mask && material.layer.mask == mask && cachedVal) {
+        I27LDOcclusionGeom prev{};
+        [cachedVal getValue:&prev];
+        if (fabs(prev.rear.size.width - rearBounds.size.width) < 0.5 &&
+            fabs(prev.rear.size.height - rearBounds.size.height) < 0.5 &&
+            fabs(prev.front.origin.x - bestFrontRect.origin.x) < 0.5 &&
+            fabs(prev.front.origin.y - bestFrontRect.origin.y) < 0.5 &&
+            fabs(prev.front.size.width - bestFrontRect.size.width) < 0.5 &&
+            fabs(prev.front.size.height - bestFrontRect.size.height) < 0.5 &&
+            fabs(prev.rad - bestFrontRadius) < 0.5) {
+            return;
+        }
+    }
     // Exact geometric subtraction: rearBounds minus front card's rounded rect (EvenOdd single-hole mask).
     UIBezierPath *path = [UIBezierPath bezierPathWithRect:rearBounds];
     [path appendPath:[UIBezierPath bezierPathWithRoundedRect:bestFrontRect cornerRadius:bestFrontRadius]];
-    CAShapeLayer *mask = objc_getAssociatedObject(material, &I27LDOcclusionMaskKey);
     if (!mask) {
         if (material.layer.mask != nil) return; // Never clobber an unrelated system mask.
         mask = [CAShapeLayer layer];
         mask.fillRule = kCAFillRuleEvenOdd;
         objc_setAssociatedObject(material, &I27LDOcclusionMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    I27LDOcclusionGeom cur = { rearBounds, bestFrontRect, bestFrontRadius };
+    objc_setAssociatedObject(material, &I27LDOcclusionGeomKey,
+                             [NSValue valueWithBytes:&cur objCType:@encode(I27LDOcclusionGeom)],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     mask.frame = rearBounds;
@@ -1579,26 +1585,35 @@ static void I27LDNotifApplyTextShadow(UIView *root, BOOL apply, unsigned depth) 
     Class matCls = GFMaterialClass();
     if (matCls && [root isKindOfClass:matCls]) return;
     if ([root isKindOfClass:UILabel.class]) {
-        CALayer *l = root.layer;
+        UILabel *label = (UILabel *)root;
         if (apply) {
-            UIColor *bg = root.backgroundColor;
+            UIColor *bg = label.backgroundColor;
             if (!bg || CGColorGetAlpha(bg.CGColor) < 0.05) {
-                if (!objc_getAssociatedObject(l, &I27LDTextShadowOrigKey)) {
-                    objc_setAssociatedObject(l, &I27LDTextShadowOrigKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (!objc_getAssociatedObject(label, &I27LDTextShadowOrigOffsetKey)) {
+                    objc_setAssociatedObject(label, &I27LDTextShadowOrigColorKey,
+                                             label.shadowColor ?: (id)NSNull.null,
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(label, &I27LDTextShadowOrigOffsetKey,
+                                             [NSValue valueWithCGSize:label.shadowOffset],
+                                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 }
-                if (l.shadowOpacity < 0.99f || fabs(l.shadowRadius - 2.2) > 0.1) {
-                    l.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.42].CGColor;
-                    l.shadowOffset = CGSizeMake(0.0, 0.5);
-                    l.shadowRadius = 2.2;
-                    l.shadowOpacity = 1.0f;
+                static UIColor *shadowCol = nil;
+                static dispatch_once_t once;
+                dispatch_once(&once, ^{ shadowCol = [UIColor colorWithWhite:0.0 alpha:0.45]; });
+                if (label.shadowColor != shadowCol) label.shadowColor = shadowCol;
+                if (fabs(label.shadowOffset.width) > 0.01 || fabs(label.shadowOffset.height - 0.75) > 0.01) {
+                    label.shadowOffset = CGSizeMake(0.0, 0.75);
                 }
             }
-        } else if (objc_getAssociatedObject(l, &I27LDTextShadowOrigKey)) {
-            objc_setAssociatedObject(l, &I27LDTextShadowOrigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            l.shadowOpacity = 0.0f;
-            l.shadowRadius = 3.0;
-            l.shadowOffset = CGSizeMake(0.0, -3.0);
-            l.shadowColor = NULL;
+        } else {
+            NSValue *origOff = objc_getAssociatedObject(label, &I27LDTextShadowOrigOffsetKey);
+            if (origOff) {
+                id origCol = objc_getAssociatedObject(label, &I27LDTextShadowOrigColorKey);
+                objc_setAssociatedObject(label, &I27LDTextShadowOrigColorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(label, &I27LDTextShadowOrigOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                label.shadowColor = [origCol isKindOfClass:UIColor.class] ? (UIColor *)origCol : nil;
+                label.shadowOffset = [origOff CGSizeValue];
+            }
         }
         return;
     }
@@ -1714,7 +1729,12 @@ static void I27LDNotifRecordStackTransform(UIView *s, CGAffineTransform t) {
     CGFloat sx = hypot(t.a, t.b);
     CGFloat sy = hypot(t.c, t.d);
     CGFloat scale = MIN(sx, sy);
-    objc_setAssociatedObject(s, &I27LDStackScaleKey, (scale < 0.992) ? @(scale) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSNumber *prev = objc_getAssociatedObject(s, &I27LDStackScaleKey);
+    BOOL wasRear = (prev != nil);
+    BOOL isRear = (scale < 0.992);
+    BOOL changed = (wasRear != isRear) || (isRear && fabs([prev doubleValue] - scale) >= 0.015);
+    if (!changed) return;
+    objc_setAssociatedObject(s, &I27LDStackScaleKey, isRear ? @(scale) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (I27LDNotifEnabled()) I27LDNotifScanList(s, 0);
 }
 static void I27LDNotifCellDimTransform(UIView *s, SEL c, CGAffineTransform t) {

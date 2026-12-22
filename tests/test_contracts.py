@@ -25,7 +25,7 @@ prefs_entry = plistlib.loads((p / 'Prefs/entry.plist').read_bytes())
 assert prefs_entry['entry']['bundle'] == 'LiquidNotificationPrefs' and prefs_entry['entry']['detail'] == 'LNPrefsController'
 prefs_root = plistlib.loads((p / 'Prefs/Resources/Root.plist').read_bytes())
 root_keys = {i['key']: i for i in prefs_root['items'] if 'key' in i}
-assert set(root_keys) == {'Enabled', 'ForceWhiteText', 'MilkyEnabled', 'MilkyOpacity', 'JellyStrength', 'BlurStrength', 'RimDarkness'}
+assert set(root_keys) == {'Enabled', 'ForceWhiteText', 'MilkyEnabled', 'MilkyOpacity', 'JellyStrength', 'RefractionStrength', 'BlurStrength', 'RimDarkness'}
 assert root_keys['MilkyEnabled']['default'] is False
 assert root_keys['Enabled']['default'] is True and root_keys['ForceWhiteText']['default'] is True
 

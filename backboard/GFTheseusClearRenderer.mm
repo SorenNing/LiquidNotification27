@@ -575,13 +575,15 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
     }
     const LNStyleState st = LNUnpackStyleState(gActiveRenderStyle);
     const float jelly = (float)st.jellyPct * 0.01f;
+    const float refractNorm = (float)st.refractPct * 0.01f;
     const float milky = (float)st.milkyPct * 0.01f;
     const float blurNorm = (float)st.blurPct * 0.01f;
     const float rimNorm = (float)st.rimDarkPct * 0.01f;
     const float jellyLinePt = 0.85f + 0.70f * jelly;
-    const float refractBoost = 1.0f + 0.35f * jelly;
-    const float satBoost = 1.06f + 0.14f * jelly;
-    const float hiBoost = 1.0f + 0.16f * jelly;
+    const float refractBoost = (st.refractPct == 0U) ? 0.0f : (0.15f + 1.55f * refractNorm);
+    const float dispBase = (st.refractPct == 0U) ? 0.0f : (0.12f + 0.98f * refractNorm);
+    const float satBoost = 1.04f + 0.16f * jelly;
+    const float hiBoost = 1.0f + 0.18f * jelly;
     const float sideRimDark = -(0.05f + 0.40f * rimNorm);
     const float notifBlurBase = (st.blurPct == 0U) ? 0.0f : (0.08f + 0.72f * blurNorm);
 
@@ -618,7 +620,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
             uniforms.glass.chainInner.x *= 0.92f * refractBoost;
             uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * (0.52f + 0.10f * jelly) * pixelsPerPoint);
             uniforms.glass.glassOuter.x *= 0.80f * refractBoost;
-            uniforms.glass.chromaticSpread = 0.45f + 0.40f * jelly;
+            uniforms.glass.chromaticSpread = dispBase;
             uniforms.glass.glassHighlight.x *= 0.98f * hiBoost;
             uniforms.glass.glassHighlight.y *= 1.00f * hiBoost;
             uniforms.glass.glassHighlight.z *= 0.85f * hiBoost;
@@ -643,7 +645,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         uniforms.glass.chainInner.x *= 0.78f * refractBoost;
         uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * (0.48f + 0.08f * jelly) * pixelsPerPoint);
         uniforms.glass.glassOuter.x *= 0.72f * refractBoost;
-        uniforms.glass.chromaticSpread = 0.45f + 0.30f * jelly;
+        uniforms.glass.chromaticSpread = dispBase * 0.85f;
         uniforms.glass.glassHighlight.x *= 0.98f * hiBoost;
         uniforms.glass.glassHighlight.y *= 1.00f * hiBoost;
         uniforms.glass.glassHighlight.z *= 0.85f * hiBoost;
@@ -663,7 +665,7 @@ BOOL GFTheseusRenderToDestinationWithRects(id<MTLDevice> device,
         uniforms.glass.chainInner.x *= 0.88f * refractBoost;
         uniforms.glass.chainInner.y = fmaxf(uniforms.glass.chainInner.y, shortSidePt * (0.52f + 0.10f * jelly) * pixelsPerPoint);
         uniforms.glass.glassOuter.x *= 0.78f * refractBoost;
-        uniforms.glass.chromaticSpread = 0.50f + 0.35f * jelly;
+        uniforms.glass.chromaticSpread = dispBase * 0.92f;
         uniforms.glass.glassHighlight.x *= 1.00f * hiBoost;
         uniforms.glass.glassHighlight.y *= 1.02f * hiBoost;
         uniforms.glass.glassHighlight.z *= 0.88f * hiBoost;

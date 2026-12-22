@@ -104,12 +104,13 @@ typedef struct LNStyleState {
     uint8_t milkyPct;
     uint8_t blurPct;
     uint8_t rimDarkPct;
+    uint8_t refractPct;
     bool milkyEnabled;
     bool valid;
 } LNStyleState;
 
 static inline LNStyleState LNDefaultStyleState(void) {
-    LNStyleState s = { 60U, 45U, 30U, 60U, false, true };
+    LNStyleState s = { 60U, 45U, 30U, 60U, 60U, false, true };
     return s;
 }
 
@@ -119,12 +120,13 @@ static inline uint8_t LNClampPct(int v) {
     return (uint8_t)v;
 }
 
-static inline uint64_t LNPackStyleState(int jellyPct, int milkyPct, int blurPct, int rimDarkPct, bool milkyEnabled) {
+static inline uint64_t LNPackStyleState(int jellyPct, int milkyPct, int blurPct, int rimDarkPct, int refractPct, bool milkyEnabled) {
     return ((uint64_t)LNClampPct(jellyPct))
          | ((uint64_t)LNClampPct(milkyPct) << 8)
          | ((uint64_t)LNClampPct(blurPct) << 16)
          | ((uint64_t)LNClampPct(rimDarkPct) << 24)
          | ((milkyEnabled ? 1ULL : 0ULL) << 32)
+         | ((uint64_t)LNClampPct(refractPct) << 40)
          | ((uint64_t)LN_STYLE_MAGIC << 56);
 }
 
@@ -136,6 +138,7 @@ static inline LNStyleState LNUnpackStyleState(uint64_t packed) {
     out.blurPct = LNClampPct((int)((packed >> 16) & 0xFFU));
     out.rimDarkPct = LNClampPct((int)((packed >> 24) & 0xFFU));
     out.milkyEnabled = ((packed >> 32) & 1ULL) != 0ULL;
+    out.refractPct = LNClampPct((int)((packed >> 40) & 0xFFU));
     out.valid = true;
     return out;
 }

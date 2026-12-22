@@ -54,13 +54,29 @@
         <dict>
             <key>cell</key><string>PSGroupCell</string>
             <key>label</key><string>果冻质感强度（%）</string>
-            <key>footerText</key><string>调节边缘凸镜折射饱满度、柔润高光宽度与透色水润感（0 为清脆薄边，100 为饱满水润果冻）。</string>
+            <key>footerText</key><string>调节柔润高光边宽度、透色饱和度与水润光泽（0 为清脆薄边，100 为饱满水润果冻）。</string>
         </dict>
         <dict>
             <key>cell</key><string>PSSliderCell</string>
             <key>default</key><real>60</real>
             <key>defaults</key><string>com.ning.liquidnotification</string>
             <key>key</key><string>JellyStrength</string>
+            <key>min</key><real>0</real>
+            <key>max</key><real>100</real>
+            <key>showValue</key><true/>
+            <key>isSegmented</key><false/>
+        </dict>
+
+        <dict>
+            <key>cell</key><string>PSGroupCell</string>
+            <key>label</key><string>边缘折射强度（%）</string>
+            <key>footerText</key><string>独立调节玻璃边缘凸镜折射与棱镜色散（0 为无折射直透，100 为强烈液态折射）。</string>
+        </dict>
+        <dict>
+            <key>cell</key><string>PSSliderCell</string>
+            <key>default</key><real>60</real>
+            <key>defaults</key><string>com.ning.liquidnotification</string>
+            <key>key</key><string>RefractionStrength</string>
             <key>min</key><real>0</real>
             <key>max</key><real>100</real>
             <key>showValue</key><true/>

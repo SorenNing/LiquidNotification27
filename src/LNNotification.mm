@@ -1121,11 +1121,12 @@ static void LNReloadPrefs(BOOL forceRepublish) {
     gLNForceWhiteText = LNReadBoolPref(defaults, @"ForceWhiteText", YES);
     BOOL milkyOn = LNReadBoolPref(defaults, @"MilkyEnabled", NO);
     int jellyPct = LNReadIntPref(defaults, @"JellyStrength", 60);
+    int refractPct = LNReadIntPref(defaults, @"RefractionStrength", 60);
     int milkyPct = LNReadIntPref(defaults, @"MilkyOpacity", 45);
     int blurPct = LNReadIntPref(defaults, @"BlurStrength", 30);
     int rimPct = LNReadIntPref(defaults, @"RimDarkness", 60);
     gLNPrefsLoaded = YES;
-    uint64_t packed = LNPackStyleState(jellyPct, milkyPct, blurPct, rimPct, milkyOn ? true : false);
+    uint64_t packed = LNPackStyleState(jellyPct, milkyPct, blurPct, rimPct, refractPct, milkyOn ? true : false);
     if (gLNStyleNotifyToken < 0) {
         notify_register_check(LN_STYLE_STATE_NOTIFY, &gLNStyleNotifyToken);
     }

@@ -3,7 +3,7 @@
   "displayName": "Notification 27",
   "repository": "SorenNing/LiquidNotification27",
   "package": "com.ning.liquidnotification",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "deployment": "17.0",
   "glassBaseline": "ning682/ios27-animations-0.3.3 94d3db7681571e75dd420e4d52d43c33bca42fb3 (iOS27features 1.0.9)",
   "author": "Ning",

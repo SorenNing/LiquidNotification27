@@ -17,6 +17,7 @@ static bool GFUsedSlots[LN_MAX_SLOTS] = {};
 static char GFBindingKey, GFLifecycleKey, GFMaterialBindingKey, GFLayerBindingKey;
 static std::atomic<int32_t> gI27LDActiveLayerHooks{0};
 static char I27LDQuickHiddenKey, I27LDQuickSizedKey, I27LDGroupedContentHiddenKey, I27LDOrigCornerCurveKey, I27LDOcclusionMaskKey;
+static char I27LDLegibilityOrigStyleKey, I27LDTextShadowOrigKey;
 static char I27LDStackScaleKey, I27LDDimSuppressedKey, I27LDDimOrigAlphaKey, I27LDDimOrigHiddenKey;
 static BOOL gI27LDOwnDimWrite = NO;
 
@@ -59,6 +60,9 @@ static UIView *I27LDNotifFindPlatterInSubtree(UIView *root, unsigned depth);
 static CGFloat I27LDNotifNodeScale(UIView *node);
 static void I27LDNotifClearOcclusionMask(UIView *material);
 static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material);
+static UIView *I27LDNotifLegibilityRoot(UIView *view);
+static void I27LDNotifApplyTextShadow(UIView *root, BOOL apply, unsigned depth);
+static void I27LDNotifSyncLegibility(UIView *view, BOOL apply);
 static void I27LDNotifScanHosting(UIView *root, unsigned depth);
 static void I27LDNotifScanList(UIView *root, unsigned depth);
 static void I27LDNotifNativeCallback(UIView *s, SEL c, IMP original, UITraitCollection *previous, BOOL hasPrevious);
@@ -844,6 +848,7 @@ static void GFRestore(GFFolderBinding *binding) {
     if (owner) {
         I27LDNotifApplyCircularCurve(owner.layer, NO);
         I27LDNotifSyncGroupedContent(owner, NO);
+        I27LDNotifSyncLegibility(owner, NO);
     }
     if (owner && objc_getAssociatedObject(owner,&GFBindingKey)==binding)
         objc_setAssociatedObject(owner,&GFBindingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -919,6 +924,7 @@ static void GFRefreshBody(UIView *view,GFFolderLifecycle *lifecycle) {
         I27LDNotifReconcileDimming(view, YES);
         I27LDNotifSyncGroupedContent(view, notifSubdued);
         I27LDNotifSyncOcclusionMask(view, material);
+        I27LDNotifSyncLegibility(view, YES);
     }
     if (!layer || CGRectIsEmpty(layer.bounds)) {
 
@@ -1557,6 +1563,82 @@ static void I27LDNotifSyncOcclusionMask(UIView *view, UIView *material) {
     mask.path = path.CGPath;
     if (material.layer.mask != mask) material.layer.mask = mask;
     [CATransaction commit];
+}
+static UIView *I27LDNotifLegibilityRoot(UIView *view) {
+    if (!view || I27LDIsQuickActionView(view) || I27LDIsNotifBannerView(view)) return nil;
+    UIView *shortLook = I27LDNotifAncestor(view, "NCNotificationShortLookView");
+    if (shortLook) return shortLook;
+    UIView *hosting = I27LDNotifAncestor(view, "NCNotificationListSupplementaryHostingView");
+    if (hosting) return hosting;
+    UIView *adjunct = I27LDNotifAncestor(view, "CSAdjunctItemView");
+    if (adjunct) return adjunct;
+    return view;
+}
+static void I27LDNotifApplyTextShadow(UIView *root, BOOL apply, unsigned depth) {
+    if (!root || depth > 8) return;
+    Class matCls = GFMaterialClass();
+    if (matCls && [root isKindOfClass:matCls]) return;
+    if ([root isKindOfClass:UILabel.class]) {
+        CALayer *l = root.layer;
+        if (apply) {
+            UIColor *bg = root.backgroundColor;
+            if (!bg || CGColorGetAlpha(bg.CGColor) < 0.05) {
+                if (!objc_getAssociatedObject(l, &I27LDTextShadowOrigKey)) {
+                    objc_setAssociatedObject(l, &I27LDTextShadowOrigKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                if (l.shadowOpacity < 0.99f || fabs(l.shadowRadius - 2.2) > 0.1) {
+                    l.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.42].CGColor;
+                    l.shadowOffset = CGSizeMake(0.0, 0.5);
+                    l.shadowRadius = 2.2;
+                    l.shadowOpacity = 1.0f;
+                }
+            }
+        } else if (objc_getAssociatedObject(l, &I27LDTextShadowOrigKey)) {
+            objc_setAssociatedObject(l, &I27LDTextShadowOrigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            l.shadowOpacity = 0.0f;
+            l.shadowRadius = 3.0;
+            l.shadowOffset = CGSizeMake(0.0, -3.0);
+            l.shadowColor = NULL;
+        }
+        return;
+    }
+    for (UIView *sub in root.subviews) {
+        I27LDNotifApplyTextShadow(sub, apply, depth + 1);
+    }
+}
+static void I27LDNotifSyncLegibility(UIView *view, BOOL apply) {
+    UIView *root = I27LDNotifLegibilityRoot(view);
+    if (!root) return;
+    UIView *targets[2] = { root, (view != root) ? view : nil };
+    if (apply) {
+        for (int i = 0; i < 2; ++i) {
+            UIView *t = targets[i];
+            if (!t) continue;
+            if (!objc_getAssociatedObject(t, &I27LDLegibilityOrigStyleKey)) {
+                objc_setAssociatedObject(t, &I27LDLegibilityOrigStyleKey,
+                                         @((NSInteger)t.overrideUserInterfaceStyle),
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            if (t.overrideUserInterfaceStyle != UIUserInterfaceStyleDark) {
+                t.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+            }
+        }
+        I27LDNotifApplyTextShadow(root, YES, 0);
+    } else {
+        I27LDNotifApplyTextShadow(root, NO, 0);
+        for (int i = 0; i < 2; ++i) {
+            UIView *t = targets[i];
+            if (!t) continue;
+            NSNumber *orig = objc_getAssociatedObject(t, &I27LDLegibilityOrigStyleKey);
+            if (orig) {
+                objc_setAssociatedObject(t, &I27LDLegibilityOrigStyleKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                UIUserInterfaceStyle style = (UIUserInterfaceStyle)[orig integerValue];
+                if (t.overrideUserInterfaceStyle != style) {
+                    t.overrideUserInterfaceStyle = style;
+                }
+            }
+        }
+    }
 }
 static void I27LDNotifScanHosting(UIView *root, unsigned depth) {
     if (!root || depth > 3) return;
